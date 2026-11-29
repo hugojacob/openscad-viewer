@@ -282,6 +282,7 @@ let infoHudEnabled = true;
 let wireframeMode = false;
 let hasFramedCamera = false;
 let lastBoundingBox = null;
+let lastMetrics = null;
 
 function initThree() {
   THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
@@ -333,8 +334,15 @@ function initThree() {
   modelGroup = new THREE.Group();
   scene.add(modelGroup);
 
-  measurementTool = new MeasurementTool(scene, camera, renderer.domElement, modelGroup, renderMeasureReadout);
   clippingTool = new ClippingTool(renderer, modelGroup);
+  measurementTool = new MeasurementTool(
+    scene,
+    camera,
+    renderer.domElement,
+    modelGroup,
+    renderMeasureReadout,
+    () => (clippingTool ? clippingTool.getActivePlanes() : []),
+  );
   printerBedOverlay = new PrinterBedOverlay(scene);
 
   const resizeObserver = new ResizeObserver(() => {
@@ -401,7 +409,7 @@ function parseOffToMeshes(text) {
     throw new Error('Truncated OFF file from OpenSCAD.');
   }
 
-  const verts = new Float32Array(numVerts * 3);
+  const verts = new Float64Array(numVerts * 3);
   for (let i = 0; i < numVerts; i++) {
     const p = lines[idx + i].split(/\s+/);
     const x = Number(p[0]);
@@ -566,7 +574,8 @@ function parseOffToMeshes(text) {
 }
 
 function updateInfoHud(metrics) {
-  if (!metrics || metrics.triCount === 0) {
+  lastMetrics = metrics && metrics.triCount > 0 ? metrics : null;
+  if (!lastMetrics) {
     elInfoHud.classList.add('hidden');
     return;
   }
@@ -640,10 +649,14 @@ function syncSliceSlidersFromTool() {
     const flip = document.getElementById(`slice-flip-${ax}`);
     if (!en || !rng || !val || !flip) continue;
     en.checked = st.enabled;
-    rng.min = st.min.toFixed(1);
-    rng.max = st.max.toFixed(1);
-    rng.value = st.value.toFixed(1);
-    val.textContent = st.value.toFixed(1);
+    const span = Math.max(0.1, st.max - st.min);
+    const step = Math.max(0.01, span / 400);
+    const decimals = step < 0.1 ? 2 : 1;
+    rng.min = st.min.toFixed(decimals);
+    rng.max = st.max.toFixed(decimals);
+    rng.step = step.toFixed(2);
+    rng.value = st.value.toFixed(decimals);
+    val.textContent = st.value.toFixed(decimals);
     flip.classList.toggle('active', st.flipped);
   }
 }
@@ -704,6 +717,7 @@ function loadMeshBuffer(format, buffer) {
     updateInfoHud(metrics);
   }
   if (measurementTool) {
+    measurementTool.clear();
     measurementTool.setModelScale(maxDim);
   }
   if (clippingTool) {
@@ -859,6 +873,7 @@ const viewerState = {
   renderTimer: null,
   renderSeq: 0,
   shareResetTimer: null,
+  hasModel: false,
 };
 
 function parseQueryOverride(raw, param) {
@@ -1215,6 +1230,7 @@ async function triggerRender() {
       triCount = loadMeshBuffer('stl', res.buffer);
     }
 
+    viewerState.hasModel = true;
     elRenderStats.textContent = `${triCount.toLocaleString()} tris · ${(res.elapsedMs / 1000).toFixed(2)}s`;
     if (!stlWorker.hasPending()) {
       elBtnDownloadStl.disabled = false;
@@ -1235,7 +1251,7 @@ async function triggerRender() {
 }
 
 async function downloadExport() {
-  if (stlWorker.hasPending()) return;
+  if (!viewerState.hasModel || stlWorker.hasPending()) return;
   const fmt = (elSelectExportFormat?.value || 'stl').toLowerCase();
   const labels = {
     stl: 'binary STL',
@@ -1304,7 +1320,7 @@ async function downloadExport() {
     showError(`${fmt.toUpperCase()} export failed: ${err.message || err}${hint}`);
   } finally {
     popLoading('stl');
-    elBtnDownloadStl.disabled = false;
+    elBtnDownloadStl.disabled = !viewerState.hasModel;
   }
 }
 
@@ -1586,7 +1602,7 @@ document.querySelectorAll('[data-cam]').forEach((btn) => {
 document.getElementById('btn-info').addEventListener('click', (e) => {
   infoHudEnabled = !infoHudEnabled;
   e.currentTarget.classList.toggle('active', infoHudEnabled);
-  elInfoHud.classList.toggle('hidden', !infoHudEnabled);
+  elInfoHud.classList.toggle('hidden', !infoHudEnabled || !lastMetrics);
 });
 
 // Point-to-Point Measuring Tool
@@ -1631,7 +1647,8 @@ for (const ax of ['x', 'y', 'z']) {
   });
   rng.addEventListener('input', () => {
     const n = Number(rng.value);
-    val.textContent = n.toFixed(1);
+    const decimals = Number(rng.step) < 0.1 ? 2 : 1;
+    val.textContent = n.toFixed(decimals);
     if (!en.checked) en.checked = true;
     clippingTool?.setAxis(ax, { enabled: true, value: n });
   });
@@ -1653,8 +1670,9 @@ elSelectBed.addEventListener('change', () => {
 
 // Keyboard shortcuts (M = Measure, Escape = clear/exit Measure)
 window.addEventListener('keydown', (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || e.isComposing) return;
   const tag = (e.target && e.target.tagName) || '';
-  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || e.target?.isContentEditable) return;
   if ((e.key === 'm' || e.key === 'M') && !elViewerView.classList.contains('hidden')) {
     toggleMeasureMode();
   } else if (e.key === 'Escape' && measurementTool?.active) {

@@ -254,9 +254,6 @@ self.onmessage = async (event) => {
       for (const f of enableFeatures) {
         if (/^[a-z0-9-]+$/i.test(f)) featureArgs.push(`--enable=${f}`);
       }
-      if (format === '3mf' && !enableFeatures.includes('lazy-union')) {
-        featureArgs.push('--enable=lazy-union');
-      }
 
       const cliArgs = [
         '-o', spec.outPath,

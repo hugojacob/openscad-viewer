@@ -14,6 +14,10 @@ concurrency:
   group: "pages"
   cancel-in-progress: false
 
+env:
+  # Pinned official OpenSCAD WebAssembly web package (update when a newer release ships on files.openscad.org)
+  OPENSCAD_WASM_URL: https://files.openscad.org/rc/OpenSCAD-2026.11-RC1-WebAssembly-web.zip
+
 jobs:
   build-and-deploy:
     environment:
@@ -32,7 +36,7 @@ jobs:
           CURL_OPTS="-fsSL --retry 3 --retry-delay 2 --connect-timeout 15"
 
           # Official OpenSCAD WebAssembly web package (Manifold backend)
-          curl $CURL_OPTS "https://files.openscad.org/rc/OpenSCAD-2026.11-RC1-WebAssembly-web.zip" -o /tmp/openscad-wasm.zip
+          curl $CURL_OPTS "$OPENSCAD_WASM_URL" -o /tmp/openscad-wasm.zip
           unzip -o /tmp/openscad-wasm.zip -d dist/wasm/
           rm -f /tmp/openscad-wasm.zip
 

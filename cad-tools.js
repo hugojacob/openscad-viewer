@@ -158,7 +158,7 @@ function createStoreZip(entries) {
     lv.setUint16(6, 0, true);
     lv.setUint16(8, 0, true); // store (no compression)
     lv.setUint16(10, 0, true);
-    lv.setUint16(12, 0, true);
+    lv.setUint16(12, 0x0021, true); // DOS date 1980-01-01
     lv.setUint32(14, crc, true);
     lv.setUint32(18, body.length, true);
     lv.setUint32(22, body.length, true);
@@ -176,7 +176,7 @@ function createStoreZip(entries) {
     cv.setUint16(8, 0, true);
     cv.setUint16(10, 0, true);
     cv.setUint16(12, 0, true);
-    cv.setUint16(14, 0, true);
+    cv.setUint16(14, 0x0021, true); // DOS date 1980-01-01
     cv.setUint32(16, crc, true);
     cv.setUint32(20, body.length, true);
     cv.setUint32(24, body.length, true);
@@ -295,12 +295,13 @@ export function build3mfFromOffData(offData, modelName = 'OpenSCAD Model') {
 // 3. Point-to-Point 3D Measuring Tool (Raycast + Screen-Space Vertex Snapping)
 // ============================================================================
 export class MeasurementTool {
-  constructor(scene, camera, domElement, modelGroup, onChange) {
+  constructor(scene, camera, domElement, modelGroup, onChange, getClipPlanes = null) {
     this.scene = scene;
     this.camera = camera;
     this.domElement = domElement;
     this.modelGroup = modelGroup;
     this.onChange = onChange;
+    this.getClipPlanes = getClipPlanes;
 
     this.active = false;
     this.points = [];
@@ -328,10 +329,12 @@ export class MeasurementTool {
     this._onPointerMove = this._handlePointerMove.bind(this);
     this._onPointerDown = this._handlePointerDown.bind(this);
     this._onPointerUp = this._handlePointerUp.bind(this);
+    this._onPointerLeave = () => { this.hoverMarker.visible = false; };
 
     domElement.addEventListener('pointermove', this._onPointerMove);
     domElement.addEventListener('pointerdown', this._onPointerDown);
     domElement.addEventListener('pointerup', this._onPointerUp);
+    domElement.addEventListener('pointerleave', this._onPointerLeave);
   }
 
   setModelScale(maxDim) {
@@ -345,6 +348,8 @@ export class MeasurementTool {
     this.domElement.style.cursor = this.active ? 'crosshair' : '';
     if (!this.active) {
       this.hoverMarker.visible = false;
+      this.points = [];
+      this._rebuildVisuals();
     }
     this._emit();
   }
@@ -367,11 +372,16 @@ export class MeasurementTool {
     const hits = this.raycaster.intersectObjects(this.modelGroup.children, true);
     if (!hits.length) return null;
 
-    const hit = hits[0];
+    // Respect active GPU cross-section clipping planes (skip hits on clipped-away geometry)
+    const planes = this.getClipPlanes ? this.getClipPlanes() : [];
+    const isVisible = (pt) => planes.every((p) => p.distanceToPoint(pt) >= -1e-4);
+    const hit = hits.find((h) => isVisible(h.point));
+    if (!hit) return null;
+
     const point = hit.point.clone();
     let snapped = false;
 
-    // Snap to closest vertex of the hit triangle if within 12 px on screen
+    // Snap to closest visible vertex of the hit triangle if within 12 px on screen
     const geom = hit.object.geometry;
     if (hit.face && geom && geom.attributes.position) {
       const posAttr = geom.attributes.position;
@@ -382,6 +392,7 @@ export class MeasurementTool {
 
       for (const vi of triIndices) {
         vWorld.fromBufferAttribute(posAttr, vi).applyMatrix4(hit.object.matrixWorld);
+        if (!isVisible(vWorld)) continue;
         vProj.copy(vWorld).project(this.camera);
         const sx = (vProj.x * 0.5 + 0.5) * rect.width + rect.left;
         const sy = (-vProj.y * 0.5 + 0.5) * rect.height + rect.top;
@@ -399,6 +410,10 @@ export class MeasurementTool {
 
   _handlePointerMove(e) {
     if (!this.active) return;
+    if (e.buttons !== 0) {
+      this.hoverMarker.visible = false;
+      return;
+    }
     const picked = this._pickSurfacePoint(e.clientX, e.clientY);
     if (picked) {
       this.hoverMarker.position.copy(picked.point);
@@ -564,9 +579,12 @@ export class ClippingTool {
       if (obj.isMesh && obj.material) {
         const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
         for (const m of mats) {
+          const prevCount = Array.isArray(m.clippingPlanes) ? m.clippingPlanes.length : 0;
           m.clippingPlanes = planes;
           m.clipShadows = true;
-          m.needsUpdate = true;
+          if (prevCount !== planes.length) {
+            m.needsUpdate = true;
+          }
         }
       }
     });

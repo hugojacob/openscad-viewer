@@ -15,7 +15,7 @@ A reusable, zero-duplication browser-based 3D viewer and Customizer for OpenSCAD
 - **Point-to-Point 3D Measuring Tool (`M`):** Click any two points on the model (with automatic vertex snapping) to measure exact 3D distance and `ΔX / ΔY / ΔZ` in millimeters.
 - **Interactive X / Y / Z Cross-Section Cutaway:** Real-time GPU clipping planes with per-axis sliders and flip toggles to inspect internal threads, cavities, and wall thicknesses.
 - **3D Printer Bed Overlay:** Toggleable build-plate outlines (`256×256` Bambu P1S/X1C, `220×220` Ender/Prusa, `180×180` A1 Mini, `300×300`) with automatic fit check.
-- **Multi-format export:** Download binary **STL**, color **3MF** (with `--enable=lazy-union` for Bambu Studio / PrusaSlicer), color **OFF**, or 2D **SVG / DXF** directly from the browser.
+- **Multi-format export:** Download binary **STL**, color **3MF** (per-face colours as 3MF base materials), color **OFF**, or 2D **SVG / DXF** directly from the browser.
 - **Automatic model gallery:** Any public repository under `@hugojacob` tagged with the GitHub topic `openscad` automatically appears on the homepage gallery.
 - **Font support for `text()` models:** Bundles compact SIL-OFL rounded fonts (`Sniglet` & `Varela Round`) via Fontconfig so parametric text models (like `name_puzzle`) render cleanly in the browser.
 
