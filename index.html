@@ -26,7 +26,16 @@
     <div class="topbar-actions">
       <a id="github-link" class="btn btn-ghost hidden" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
       <button id="btn-share" class="btn btn-ghost hidden" title="Copy link with current parameters">Share</button>
-      <button id="btn-download-stl" class="btn btn-primary hidden" disabled>Download STL</button>
+      <div id="export-group" class="export-group hidden">
+        <select id="select-export-format" class="export-select" aria-label="Export format">
+          <option value="stl">STL</option>
+          <option value="3mf">3MF (Color)</option>
+          <option value="off">OFF (Color)</option>
+          <option value="svg">SVG (2D)</option>
+          <option value="dxf">DXF (2D)</option>
+        </select>
+        <button id="btn-download-stl" class="btn btn-primary" disabled>Download</button>
+      </div>
       <button id="btn-toggle-sidebar" class="btn btn-ghost hidden" title="Toggle Customizer">Customizer</button>
     </div>
   </header>
@@ -69,6 +78,71 @@
 
       <div class="viewport-hud-left">
         <span id="render-stats" class="badge">Ready</span>
+        <div id="info-hud" class="info-hud hidden" aria-label="Model dimensions and print info">
+          <div class="info-row">
+            <span class="info-key">Size</span>
+            <span id="info-size" class="info-val">—</span>
+          </div>
+          <div class="info-row">
+            <span class="info-key">Volume</span>
+            <span id="info-volume" class="info-val">—</span>
+          </div>
+          <div class="info-row">
+            <span class="info-key">Est. PETG</span>
+            <span id="info-weight" class="info-val">—</span>
+          </div>
+          <div class="info-row">
+            <span class="info-key">Mesh</span>
+            <span id="info-manifold" class="info-val">—</span>
+          </div>
+          <div id="info-bed-row" class="info-row hidden">
+            <span class="info-key">Bed Fit</span>
+            <span id="info-bed-fit" class="info-val">—</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Point-to-Point Measuring Tool HUD -->
+      <div id="measure-panel" class="tool-panel tool-panel-top-right hidden" aria-label="Measuring tool">
+        <div class="tool-panel-header">
+          <span>Measure (mm)</span>
+          <div class="tool-panel-actions">
+            <button id="btn-measure-clear" class="btn btn-small btn-ghost">Clear</button>
+            <button id="btn-measure-close" class="icon-btn" aria-label="Close measuring tool">✕</button>
+          </div>
+        </div>
+        <div id="measure-readout" class="measure-readout">Click 2 points on the model (snaps to vertices).</div>
+      </div>
+
+      <!-- Interactive X/Y/Z Cross-Section Cutaway Panel -->
+      <div id="slice-panel" class="tool-panel tool-panel-bottom-right hidden" aria-label="Cross-section clipping planes">
+        <div class="tool-panel-header">
+          <span>Cross-Section Slice</span>
+          <div class="tool-panel-actions">
+            <button id="btn-slice-reset" class="btn btn-small btn-ghost">Reset</button>
+            <button id="btn-slice-close" class="icon-btn" aria-label="Close slice panel">✕</button>
+          </div>
+        </div>
+        <div class="slice-body">
+          <div class="slice-row" data-axis="x">
+            <label class="slice-check"><input type="checkbox" id="slice-en-x" /><span>X</span></label>
+            <input type="range" id="slice-rng-x" step="0.5" aria-label="X cross-section plane" />
+            <span id="slice-val-x" class="slice-val">0.0</span>
+            <button id="slice-flip-x" class="hud-btn" title="Flip X slice direction" aria-label="Flip X slice">⇄</button>
+          </div>
+          <div class="slice-row" data-axis="y">
+            <label class="slice-check"><input type="checkbox" id="slice-en-y" /><span>Y</span></label>
+            <input type="range" id="slice-rng-y" step="0.5" aria-label="Y cross-section plane" />
+            <span id="slice-val-y" class="slice-val">0.0</span>
+            <button id="slice-flip-y" class="hud-btn" title="Flip Y slice direction" aria-label="Flip Y slice">⇄</button>
+          </div>
+          <div class="slice-row" data-axis="z">
+            <label class="slice-check"><input type="checkbox" id="slice-en-z" /><span>Z</span></label>
+            <input type="range" id="slice-rng-z" step="0.5" aria-label="Z cross-section plane" />
+            <span id="slice-val-z" class="slice-val">0.0</span>
+            <button id="slice-flip-z" class="hud-btn" title="Flip Z slice direction" aria-label="Flip Z slice">⇄</button>
+          </div>
+        </div>
       </div>
 
       <div class="viewport-hud-bottom">
@@ -76,6 +150,17 @@
         <button class="hud-btn" data-cam="top" title="Top view (+Z)">Top</button>
         <button class="hud-btn" data-cam="front" title="Front view">Front</button>
         <button class="hud-btn" data-cam="side" title="Side view">Side</button>
+        <span class="hud-sep"></span>
+        <button id="btn-info" class="hud-btn active" title="Toggle Model Info HUD">Info</button>
+        <button id="btn-measure" class="hud-btn" title="Point-to-point measuring tool (M)">Measure</button>
+        <button id="btn-slice" class="hud-btn" title="Interactive X/Y/Z cross-section slice">Slice</button>
+        <select id="select-bed" class="hud-select" aria-label="3D printer bed size overlay" title="3D printer build-plate overlay">
+          <option value="none">Bed: Off</option>
+          <option value="p1s">Bed: 256×256</option>
+          <option value="prusa">Bed: 220×220</option>
+          <option value="a1mini">Bed: 180×180</option>
+          <option value="large">Bed: 300×300</option>
+        </select>
         <span class="hud-sep"></span>
         <button id="btn-grid" class="hud-btn active" title="Toggle build plate grid">Grid</button>
         <button id="btn-wireframe" class="hud-btn" title="Toggle wireframe">Wire</button>

@@ -9,9 +9,13 @@ A reusable, zero-duplication browser-based 3D viewer and Customizer for OpenSCAD
 ## Features
 
 - **Zero code duplication across model repositories:** Host OpenSCAD WebAssembly once here and open any public GitHub `.scad` model directly via URL parameters.
-- **Native OpenSCAD Customizer:** Automatically parses all `/* [Section] */` parameters, dropdowns, sliders, checkboxes, and text inputs via OpenSCAD's own `--export-format=param`.
+- **Native OpenSCAD Customizer:** Automatically parses all `/* [Section] */` parameters, dropdowns, sliders, checkboxes, vectors, and text inputs via OpenSCAD's own `--export-format=param`.
 - **Fast Manifold WASM rendering with color & transparency:** Preserves OpenSCAD `color()` surfaces (including translucent parts) in an interactive Three.js Z-up CAD viewport.
-- **One-click STL export:** Customize any parameter in the browser and download a watertight binary `.stl` immediately.
+- **Model Info HUD:** Live `X × Y × Z mm` dimensions, signed volume (`cm³`), surface area (`cm²`), estimated PETG/PLA filament weight (`g`), and watertight/manifold mesh check.
+- **Point-to-Point 3D Measuring Tool (`M`):** Click any two points on the model (with automatic vertex snapping) to measure exact 3D distance and `ΔX / ΔY / ΔZ` in millimeters.
+- **Interactive X / Y / Z Cross-Section Cutaway:** Real-time GPU clipping planes with per-axis sliders and flip toggles to inspect internal threads, cavities, and wall thicknesses.
+- **3D Printer Bed Overlay:** Toggleable build-plate outlines (`256×256` Bambu P1S/X1C, `220×220` Ender/Prusa, `180×180` A1 Mini, `300×300`) with automatic fit check.
+- **Multi-format export:** Download binary **STL**, color **3MF** (with `--enable=lazy-union` for Bambu Studio / PrusaSlicer), color **OFF**, or 2D **SVG / DXF** directly from the browser.
 - **Automatic model gallery:** Any public repository under `@hugojacob` tagged with the GitHub topic `openscad` automatically appears on the homepage gallery.
 - **Font support for `text()` models:** Bundles compact SIL-OFL rounded fonts (`Sniglet` & `Varela Round`) via Fontconfig so parametric text models (like `name_puzzle`) render cleanly in the browser.
 

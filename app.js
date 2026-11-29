@@ -1,6 +1,13 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { STLLoader } from 'three/addons/loaders/STLLoader.js';
+import {
+  computeMeshMetrics,
+  build3mfFromOffData,
+  MeasurementTool,
+  ClippingTool,
+  PrinterBedOverlay,
+} from './cad-tools.js';
 
 // ============================================================================
 // Configuration — Reusable across all GitHub OpenSCAD repos
@@ -44,6 +51,8 @@ const elInputFile = document.getElementById('input-file');
 const elBreadcrumb = document.getElementById('model-breadcrumb');
 const elGithubLink = document.getElementById('github-link');
 const elBtnShare = document.getElementById('btn-share');
+const elExportGroup = document.getElementById('export-group');
+const elSelectExportFormat = document.getElementById('select-export-format');
 const elBtnDownloadStl = document.getElementById('btn-download-stl');
 const elBtnToggleSidebar = document.getElementById('btn-toggle-sidebar');
 
@@ -54,6 +63,17 @@ const elLoadingText = document.getElementById('loading-text');
 const elErrorBanner = document.getElementById('error-banner');
 const elErrorText = document.getElementById('error-text');
 const elRenderStats = document.getElementById('render-stats');
+const elInfoHud = document.getElementById('info-hud');
+const elInfoSize = document.getElementById('info-size');
+const elInfoVolume = document.getElementById('info-volume');
+const elInfoWeight = document.getElementById('info-weight');
+const elInfoManifold = document.getElementById('info-manifold');
+const elInfoBedRow = document.getElementById('info-bed-row');
+const elInfoBedFit = document.getElementById('info-bed-fit');
+const elMeasurePanel = document.getElementById('measure-panel');
+const elMeasureReadout = document.getElementById('measure-readout');
+const elSlicePanel = document.getElementById('slice-panel');
+const elSelectBed = document.getElementById('select-bed');
 const elConsoleDrawer = document.getElementById('console-drawer');
 const elConsoleOutput = document.getElementById('console-output');
 
@@ -255,6 +275,10 @@ function clearError() {
 // Three.js Z-Up CAD Scene
 // ============================================================================
 let scene, camera, renderer, controls, modelGroup, gridHelper;
+let measurementTool = null;
+let clippingTool = null;
+let printerBedOverlay = null;
+let infoHudEnabled = true;
 let wireframeMode = false;
 let hasFramedCamera = false;
 let lastBoundingBox = null;
@@ -308,6 +332,10 @@ function initThree() {
 
   modelGroup = new THREE.Group();
   scene.add(modelGroup);
+
+  measurementTool = new MeasurementTool(scene, camera, renderer.domElement, modelGroup, renderMeasureReadout);
+  clippingTool = new ClippingTool(renderer, modelGroup);
+  printerBedOverlay = new PrinterBedOverlay(scene);
 
   const resizeObserver = new ResizeObserver(() => {
     const rw = elViewportWrap.clientWidth;
@@ -392,9 +420,24 @@ function parseOffToMeshes(text) {
   const opaqueCol = [];
   const transPos = [];
   const transCol = []; // 4-component RGBA vertex colors
+  const indexedTriangles = []; // [v0, v1, v2, colorIdx, ...] for 3MF export
+  const paletteColors = [];    // [[sr, sg, sb, a], ...]
+  const paletteMap = new Map();
+
+  const getPaletteIdx = (sr, sg, sb, a) => {
+    const key = `${Math.round(sr * 255)},${Math.round(sg * 255)},${Math.round(sb * 255)},${Math.round(a * 255)}`;
+    let ci = paletteMap.get(key);
+    if (ci === undefined) {
+      ci = paletteColors.length;
+      paletteColors.push([sr, sg, sb, a]);
+      paletteMap.set(key, ci);
+    }
+    return ci;
+  };
 
   const tmpColor = new THREE.Color();
-  tmpColor.setRGB(0.96, 0.80, 0.28, THREE.SRGBColorSpace);
+  const defSr = 0.96, defSg = 0.80, defSb = 0.28;
+  tmpColor.setRGB(defSr, defSg, defSb, THREE.SRGBColorSpace);
   const defR = tmpColor.r, defG = tmpColor.g, defB = tmpColor.b;
 
   for (let f = 0; f < numFaces; f++) {
@@ -414,6 +457,7 @@ function parseOffToMeshes(text) {
     }
     if (!validFace) continue;
 
+    let sr = defSr, sg = defSg, sb = defSb;
     let linR = defR, linG = defG, linB = defB, alpha = 1.0;
     const colorRaw = rawTokens.slice(n + 1, Math.min(rawTokens.length, n + 5));
     if (colorRaw.length >= 3) {
@@ -424,9 +468,9 @@ function parseOffToMeshes(text) {
         const isByteRange = hasGt1 || (!hasDecimal && colorNums.every((c) => Number.isInteger(c)));
         const scale = isByteRange ? 1 / 255 : 1;
 
-        const sr = Math.max(0, Math.min(1, colorNums[0] * scale));
-        const sg = Math.max(0, Math.min(1, colorNums[1] * scale));
-        const sb = Math.max(0, Math.min(1, colorNums[2] * scale));
+        sr = Math.max(0, Math.min(1, colorNums[0] * scale));
+        sg = Math.max(0, Math.min(1, colorNums[1] * scale));
+        sb = Math.max(0, Math.min(1, colorNums[2] * scale));
         alpha = colorNums.length >= 4 ? Math.max(0, Math.min(1, colorNums[3] * scale)) : 1.0;
 
         tmpColor.setRGB(sr, sg, sb, THREE.SRGBColorSpace);
@@ -436,12 +480,14 @@ function parseOffToMeshes(text) {
       }
     }
 
+    const colorIdx = getPaletteIdx(sr, sg, sb, alpha);
     const isTrans = alpha < 0.98;
     const v0 = faceVerts[0];
 
     for (let k = 1; k < n - 1; k++) {
       const v1 = faceVerts[k];
       const v2 = faceVerts[k + 1];
+      indexedTriangles.push(v0, v1, v2, colorIdx);
       if (isTrans) {
         transPos.push(
           verts[v0 * 3], verts[v0 * 3 + 1], verts[v0 * 3 + 2],
@@ -468,6 +514,10 @@ function parseOffToMeshes(text) {
   if (triCount === 0) {
     throw new Error('Model produced 0 valid triangles.');
   }
+
+  const flatPositions = new Float32Array(opaquePos.length + transPos.length);
+  flatPositions.set(opaquePos, 0);
+  flatPositions.set(transPos, opaquePos.length);
 
   const meshes = [];
   if (opaquePos.length > 0) {
@@ -507,7 +557,95 @@ function parseOffToMeshes(text) {
     meshes.push(mesh);
   }
 
-  return { meshes, triCount };
+  return {
+    meshes,
+    triCount,
+    flatPositions,
+    offData: { verts, triangles: indexedTriangles, colors: paletteColors },
+  };
+}
+
+function updateInfoHud(metrics) {
+  if (!metrics || metrics.triCount === 0) {
+    elInfoHud.classList.add('hidden');
+    return;
+  }
+  const { size, volumeCm3, areaCm2, petgSolidG, petgEstG, plaSolidG, manifoldChecked, isManifold, openEdges, nonManifoldEdges } = metrics;
+  elInfoSize.textContent = `${size.x.toFixed(1)} × ${size.y.toFixed(1)} × ${size.z.toFixed(1)} mm`;
+  elInfoVolume.textContent = `${volumeCm3.toFixed(1)} cm³`;
+  elInfoVolume.title = `Surface area: ${areaCm2.toFixed(1)} cm²`;
+  elInfoWeight.textContent = `~${petgEstG.toFixed(1)} g (${petgSolidG.toFixed(1)} g solid)`;
+  elInfoWeight.title = `PETG (1.27 g/cm³): ~${petgEstG.toFixed(1)} g @ ~40% infill / ${petgSolidG.toFixed(1)} g @ 100% solid | PLA solid: ${plaSolidG.toFixed(1)} g`;
+
+  elInfoManifold.classList.remove('status-ok', 'status-warn', 'status-err');
+  if (!manifoldChecked) {
+    elInfoManifold.textContent = `${metrics.triCount.toLocaleString()} tris`;
+  } else if (isManifold) {
+    elInfoManifold.textContent = '✓ Watertight';
+    elInfoManifold.classList.add('status-ok');
+  } else {
+    elInfoManifold.textContent = `⚠ ${openEdges} open / ${nonManifoldEdges} non-manifold`;
+    elInfoManifold.classList.add('status-warn');
+  }
+
+  if (infoHudEnabled) {
+    elInfoHud.classList.remove('hidden');
+  }
+}
+
+function updateBedFitHud(fit) {
+  elInfoBedFit.classList.remove('status-ok', 'status-err');
+  if (!fit) {
+    elInfoBedRow.classList.add('hidden');
+    elSelectBed.classList.remove('active');
+    return;
+  }
+  elSelectBed.classList.add('active');
+  elInfoBedRow.classList.remove('hidden');
+  if (fit.fits) {
+    elInfoBedFit.textContent = `✓ Fits ${fit.bedW}×${fit.bedD} mm`;
+    elInfoBedFit.classList.add('status-ok');
+  } else {
+    elInfoBedFit.textContent = `✕ Exceeds ${fit.bedW}×${fit.bedD} mm`;
+    elInfoBedFit.classList.add('status-err');
+  }
+}
+
+function renderMeasureReadout(state) {
+  if (!state || state.count === 0) {
+    elMeasureReadout.textContent = 'Click 2 points on the model (snaps to vertices).';
+    return;
+  }
+  if (state.count === 1) {
+    elMeasureReadout.textContent = 'Point A set — click a second point to measure.';
+    return;
+  }
+  elMeasureReadout.innerHTML = '';
+  const distEl = document.createElement('div');
+  distEl.className = 'measure-dist';
+  distEl.textContent = `${state.distance.toFixed(2)} mm`;
+  const deltasEl = document.createElement('div');
+  deltasEl.className = 'measure-deltas';
+  deltasEl.textContent = `ΔX ${state.dx.toFixed(2)} · ΔY ${state.dy.toFixed(2)} · ΔZ ${state.dz.toFixed(2)}`;
+  elMeasureReadout.append(distEl, deltasEl);
+}
+
+function syncSliceSlidersFromTool() {
+  if (!clippingTool) return;
+  for (const ax of ['x', 'y', 'z']) {
+    const st = clippingTool.axes[ax];
+    const en = document.getElementById(`slice-en-${ax}`);
+    const rng = document.getElementById(`slice-rng-${ax}`);
+    const val = document.getElementById(`slice-val-${ax}`);
+    const flip = document.getElementById(`slice-flip-${ax}`);
+    if (!en || !rng || !val || !flip) continue;
+    en.checked = st.enabled;
+    rng.min = st.min.toFixed(1);
+    rng.max = st.max.toFixed(1);
+    rng.value = st.value.toFixed(1);
+    val.textContent = st.value.toFixed(1);
+    flip.classList.toggle('active', st.flipped);
+  }
 }
 
 function updateCameraBounds() {
@@ -525,12 +663,14 @@ function updateCameraBounds() {
 function loadMeshBuffer(format, buffer) {
   clearModel();
   let triCount = 0;
+  let flatPositions = null;
 
   if (format === 'off') {
     const text = new TextDecoder().decode(buffer);
     const parsed = parseOffToMeshes(text);
     for (const m of parsed.meshes) modelGroup.add(m);
     triCount = parsed.triCount;
+    flatPositions = parsed.flatPositions;
   } else {
     const loader = new STLLoader();
     const geom = loader.parse(buffer);
@@ -545,13 +685,35 @@ function loadMeshBuffer(format, buffer) {
       metalness: 0.1,
       flatShading: true,
       wireframe: wireframeMode,
+      side: THREE.DoubleSide,
     });
     modelGroup.add(new THREE.Mesh(geom, mat));
     triCount = geom.attributes.position.count / 3;
+    flatPositions = geom.attributes.position.array;
   }
 
   lastBoundingBox = new THREE.Box3().setFromObject(modelGroup);
   updateCameraBounds();
+
+  const size = new THREE.Vector3();
+  lastBoundingBox.getSize(size);
+  const maxDim = Math.max(size.x, size.y, size.z, 20);
+
+  if (flatPositions) {
+    const metrics = computeMeshMetrics(flatPositions);
+    updateInfoHud(metrics);
+  }
+  if (measurementTool) {
+    measurementTool.setModelScale(maxDim);
+  }
+  if (clippingTool) {
+    clippingTool.updateBounds(lastBoundingBox);
+    syncSliceSlidersFromTool();
+  }
+  if (printerBedOverlay) {
+    updateBedFitHud(printerBedOverlay.update(lastBoundingBox));
+  }
+
   if (!hasFramedCamera) {
     setCameraPreset('iso');
     hasFramedCamera = true;
@@ -1072,10 +1234,26 @@ async function triggerRender() {
   }
 }
 
-async function downloadStl() {
+async function downloadExport() {
   if (stlWorker.hasPending()) return;
+  const fmt = (elSelectExportFormat?.value || 'stl').toLowerCase();
+  const labels = {
+    stl: 'binary STL',
+    '3mf': '3MF (with colors)',
+    off: 'OFF (with colors)',
+    svg: '2D SVG',
+    dxf: '2D DXF',
+  };
+  const mimeTypes = {
+    stl: 'application/octet-stream',
+    '3mf': 'model/3mf',
+    off: 'text/plain;charset=utf-8',
+    svg: 'image/svg+xml;charset=utf-8',
+    dxf: 'application/dxf',
+  };
+
   clearError();
-  pushLoading('stl', 'Generating binary STL…');
+  pushLoading('stl', `Generating ${labels[fmt] || fmt.toUpperCase()}…`);
   elBtnDownloadStl.disabled = true;
 
   try {
@@ -1084,16 +1262,30 @@ async function downloadStl() {
       files: viewerState.files,
       entryFile: viewerState.entryFile,
       vars,
-      format: 'stl',
+      format: fmt,
     });
     const rawStem = (viewerState.entryFile || 'model').replace(/\.scad$/i, '').split('/').pop();
     const stem = sanitizeFilenamePart(rawStem) || 'model';
     const partPart = vars.part ? sanitizeFilenamePart(vars.part) : '';
     const wordPart = vars.word ? sanitizeFilenamePart(vars.word) : '';
     const suffix = [partPart, wordPart].filter(Boolean).join('_');
-    const filename = `${stem}${suffix ? '_' + suffix : ''}.stl`;
+    const baseName = `${stem}${suffix ? '_' + suffix : ''}`;
+    const filename = `${baseName}.${fmt}`;
 
-    const blob = new Blob([res.buffer], { type: 'application/octet-stream' });
+    let blob;
+    if (fmt === '3mf') {
+      const offText = new TextDecoder().decode(res.buffer);
+      const parsed = parseOffToMeshes(offText);
+      // Dispose temporary Three.js geometries created during OFF parse
+      for (const m of parsed.meshes) {
+        if (m.geometry) m.geometry.dispose();
+        if (m.material) m.material.dispose();
+      }
+      blob = build3mfFromOffData(parsed.offData, baseName);
+    } else {
+      blob = new Blob([res.buffer], { type: mimeTypes[fmt] || 'application/octet-stream' });
+    }
+
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -1106,7 +1298,10 @@ async function downloadStl() {
     if (Array.isArray(err.logs) && err.logs.length > 0) {
       elConsoleOutput.textContent = err.logs.join('\n');
     }
-    showError(`STL export failed: ${err.message || err}`);
+    const hint = (fmt === 'svg' || fmt === 'dxf')
+      ? ' (Note: SVG/DXF export requires 2D geometry or projection().)'
+      : '';
+    showError(`${fmt.toUpperCase()} export failed: ${err.message || err}${hint}`);
   } finally {
     popLoading('stl');
     elBtnDownloadStl.disabled = false;
@@ -1242,7 +1437,7 @@ async function showViewer(params) {
   elViewerView.classList.remove('hidden');
   elBreadcrumb.classList.remove('hidden');
   elBtnShare.classList.remove('hidden');
-  elBtnDownloadStl.classList.remove('hidden');
+  elExportGroup.classList.remove('hidden');
   elBtnToggleSidebar.classList.remove('hidden');
 
   pushLoading('init', 'Loading OpenSCAD WebAssembly & model…');
@@ -1316,7 +1511,7 @@ elLoadForm.addEventListener('submit', (e) => {
 });
 
 elBtnRender.addEventListener('click', () => triggerRender());
-elBtnDownloadStl.addEventListener('click', () => downloadStl());
+elBtnDownloadStl.addEventListener('click', () => downloadExport());
 
 elBtnResetParams.addEventListener('click', () => {
   const openGroups = new Set(
@@ -1385,6 +1580,87 @@ document.getElementById('btn-wireframe').addEventListener('click', (e) => {
 
 document.querySelectorAll('[data-cam]').forEach((btn) => {
   btn.addEventListener('click', () => setCameraPreset(btn.dataset.cam));
+});
+
+// Model Info HUD toggle
+document.getElementById('btn-info').addEventListener('click', (e) => {
+  infoHudEnabled = !infoHudEnabled;
+  e.currentTarget.classList.toggle('active', infoHudEnabled);
+  elInfoHud.classList.toggle('hidden', !infoHudEnabled);
+});
+
+// Point-to-Point Measuring Tool
+function toggleMeasureMode(forceState) {
+  if (!measurementTool) return;
+  const next = forceState !== undefined ? Boolean(forceState) : !measurementTool.active;
+  measurementTool.setActive(next);
+  document.getElementById('btn-measure').classList.toggle('active', next);
+  elMeasurePanel.classList.toggle('hidden', !next);
+}
+
+document.getElementById('btn-measure').addEventListener('click', () => toggleMeasureMode());
+document.getElementById('btn-measure-clear').addEventListener('click', () => measurementTool?.clear());
+document.getElementById('btn-measure-close').addEventListener('click', () => {
+  measurementTool?.clear();
+  toggleMeasureMode(false);
+});
+
+// Interactive X/Y/Z Cross-Section Slice Panel
+function toggleSlicePanel(forceState) {
+  const show = forceState !== undefined ? Boolean(forceState) : elSlicePanel.classList.contains('hidden');
+  elSlicePanel.classList.toggle('hidden', !show);
+  document.getElementById('btn-slice').classList.toggle('active', show || Boolean(clippingTool?.getActivePlanes().length));
+}
+
+document.getElementById('btn-slice').addEventListener('click', () => toggleSlicePanel());
+document.getElementById('btn-slice-close').addEventListener('click', () => toggleSlicePanel(false));
+document.getElementById('btn-slice-reset').addEventListener('click', () => {
+  clippingTool?.reset();
+  syncSliceSlidersFromTool();
+  document.getElementById('btn-slice').classList.toggle('active', !elSlicePanel.classList.contains('hidden'));
+});
+
+for (const ax of ['x', 'y', 'z']) {
+  const en = document.getElementById(`slice-en-${ax}`);
+  const rng = document.getElementById(`slice-rng-${ax}`);
+  const val = document.getElementById(`slice-val-${ax}`);
+  const flip = document.getElementById(`slice-flip-${ax}`);
+
+  en.addEventListener('change', () => {
+    clippingTool?.setAxis(ax, { enabled: en.checked });
+  });
+  rng.addEventListener('input', () => {
+    const n = Number(rng.value);
+    val.textContent = n.toFixed(1);
+    if (!en.checked) en.checked = true;
+    clippingTool?.setAxis(ax, { enabled: true, value: n });
+  });
+  flip.addEventListener('click', () => {
+    if (!clippingTool) return;
+    const nextFlip = !clippingTool.axes[ax].flipped;
+    flip.classList.toggle('active', nextFlip);
+    if (!en.checked) en.checked = true;
+    clippingTool.setAxis(ax, { enabled: true, flipped: nextFlip });
+  });
+}
+
+// 3D Printer Build-Plate Overlay
+elSelectBed.addEventListener('change', () => {
+  if (!printerBedOverlay) return;
+  const fit = printerBedOverlay.setPreset(elSelectBed.value, lastBoundingBox);
+  updateBedFitHud(fit);
+});
+
+// Keyboard shortcuts (M = Measure, Escape = clear/exit Measure)
+window.addEventListener('keydown', (e) => {
+  const tag = (e.target && e.target.tagName) || '';
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  if ((e.key === 'm' || e.key === 'M') && !elViewerView.classList.contains('hidden')) {
+    toggleMeasureMode();
+  } else if (e.key === 'Escape' && measurementTool?.active) {
+    measurementTool.clear();
+    toggleMeasureMode(false);
+  }
 });
 
 const urlParams = new URLSearchParams(location.search);

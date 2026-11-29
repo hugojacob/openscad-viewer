@@ -233,7 +233,7 @@ self.onmessage = async (event) => {
     }
 
     if (type === 'render') {
-      const { files, entryFile, vars = {}, format = 'off' } = payload;
+      const { files, entryFile, vars = {}, format = 'off', enableFeatures = [] } = payload;
       const defArgs = [];
       for (const [k, v] of Object.entries(vars)) {
         if (!VALID_VAR_NAME.test(k)) {
@@ -241,19 +241,41 @@ self.onmessage = async (event) => {
         }
         defArgs.push('-D', `${k}=${formatScadValue(v)}`);
       }
-      const exportFmt = format === 'stl' ? 'binstl' : 'off';
-      const outPath = format === 'stl' ? '/tmp/out.stl' : '/tmp/out.off';
+
+      const fmtMap = {
+        stl: { exportFmt: 'binstl', outPath: '/tmp/out.stl', is3d: true },
+        off: { exportFmt: 'off',    outPath: '/tmp/out.off', is3d: true },
+        '3mf': { exportFmt: 'off',  outPath: '/tmp/out.off', is3d: true },
+        svg: { exportFmt: 'svg',    outPath: '/tmp/out.svg', is3d: false },
+        dxf: { exportFmt: 'dxf',    outPath: '/tmp/out.dxf', is3d: false },
+      };
+      const spec = fmtMap[format] || fmtMap.off;
+      const featureArgs = [];
+      for (const f of enableFeatures) {
+        if (/^[a-z0-9-]+$/i.test(f)) featureArgs.push(`--enable=${f}`);
+      }
+      if (format === '3mf' && !enableFeatures.includes('lazy-union')) {
+        featureArgs.push('--enable=lazy-union');
+      }
+
+      const cliArgs = [
+        '-o', spec.outPath,
+        ...(spec.is3d ? ['--backend=manifold'] : []),
+        `--export-format=${spec.exportFmt}`,
+        ...featureArgs,
+        ...defArgs,
+      ];
 
       const { output, logs, elapsedMs } = await runOpenSCAD({
         files,
         entryFile,
-        args: ['-o', outPath, '--backend=manifold', `--export-format=${exportFmt}`, ...defArgs],
-        outPath,
+        args: cliArgs,
+        outPath: spec.outPath,
         mountFonts: true,
       });
 
       const buffer = output.buffer.slice(output.byteOffset, output.byteOffset + output.byteLength);
-      self.postMessage({ id, ok: true, format: exportFmt, buffer, logs, elapsedMs }, [buffer]);
+      self.postMessage({ id, ok: true, format: spec.exportFmt, buffer, logs, elapsedMs }, [buffer]);
       return;
     }
 

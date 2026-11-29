@@ -27,7 +27,7 @@ jobs:
       - name: Fetch official OpenSCAD WebAssembly package & open-source fonts
         run: |
           mkdir -p dist/wasm dist/fonts
-          cp index.html style.css app.js worker.js fonts.conf dist/
+          cp index.html style.css app.js cad-tools.js worker.js fonts.conf dist/
 
           CURL_OPTS="-fsSL --retry 3 --retry-delay 2 --connect-timeout 15"
 
