@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpenSCAD 3D Viewer</title>
+  <link rel="stylesheet" href="./style.css" />
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <header id="topbar">
+    <div class="brand">
+      <a href="./" class="brand-link" title="Model Gallery">
+        <span class="brand-icon">◆</span>
+        <span class="brand-name">OpenSCAD Viewer</span>
+      </a>
+      <span id="model-breadcrumb" class="breadcrumb hidden"></span>
+    </div>
+    <div class="topbar-actions">
+      <a id="github-link" class="btn btn-ghost hidden" target="_blank" rel="noopener">GitHub ↗</a>
+      <button id="btn-share" class="btn btn-ghost hidden" title="Copy link with current parameters">Share</button>
+      <button id="btn-download-stl" class="btn btn-primary hidden" disabled>Download STL</button>
+      <button id="btn-toggle-sidebar" class="btn btn-ghost hidden" title="Toggle Customizer">Customizer</button>
+    </div>
+  </header>
+
+  <!-- GALLERY VIEW (default when no ?repo= is specified) -->
+  <main id="gallery-view" class="gallery-view hidden">
+    <section class="hero">
+      <h1>Interactive 3D OpenSCAD Models</h1>
+      <p>Powered by official OpenSCAD WebAssembly (Manifold backend) running 100% in your browser. Customize parameters live and export watertight STLs.</p>
+      <form id="load-repo-form" class="load-form">
+        <input id="input-repo" type="text" placeholder="owner/repo (e.g. hugojacob/gate_release_mechanism)" required />
+        <input id="input-file" type="text" placeholder="file.scad (optional — auto-detected)" />
+        <button type="submit" class="btn btn-primary">Open Model</button>
+      </form>
+    </section>
+
+    <section class="gallery-section">
+      <div class="gallery-header">
+        <h2>Models</h2>
+        <span id="gallery-status" class="muted"></span>
+      </div>
+      <div id="gallery-grid" class="gallery-grid"></div>
+    </section>
+  </main>
+
+  <!-- 3D VIEWER + CUSTOMIZER VIEW -->
+  <main id="viewer-view" class="viewer-view hidden">
+    <div id="viewport-wrap" class="viewport-wrap">
+      <canvas id="viewport"></canvas>
+
+      <div id="loading-overlay" class="loading-overlay hidden">
+        <div class="spinner"></div>
+        <div id="loading-text" class="loading-text">Loading OpenSCAD WebAssembly…</div>
+      </div>
+
+      <div id="error-banner" class="error-banner hidden">
+        <span id="error-text"></span>
+        <button id="btn-close-error" class="icon-btn" aria-label="Dismiss">✕</button>
+      </div>
+
+      <div class="viewport-hud-left">
+        <span id="render-stats" class="badge">Ready</span>
+      </div>
+
+      <div class="viewport-hud-bottom">
+        <button class="hud-btn" data-cam="iso" title="Isometric view">Iso</button>
+        <button class="hud-btn" data-cam="top" title="Top view (+Z)">Top</button>
+        <button class="hud-btn" data-cam="front" title="Front view">Front</button>
+        <button class="hud-btn" data-cam="side" title="Side view">Side</button>
+        <span class="hud-sep"></span>
+        <button id="btn-grid" class="hud-btn active" title="Toggle build plate grid">Grid</button>
+        <button id="btn-wireframe" class="hud-btn" title="Toggle wireframe">Wire</button>
+        <button id="btn-console" class="hud-btn" title="Toggle OpenSCAD console">Log</button>
+      </div>
+
+      <div id="console-drawer" class="console-drawer hidden">
+        <div class="console-header">
+          <span>OpenSCAD Console</span>
+          <button id="btn-close-console" class="icon-btn">✕</button>
+        </div>
+        <pre id="console-output"></pre>
+      </div>
+    </div>
+
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <h2>Customizer</h2>
+        <div class="sidebar-controls">
+          <label class="toggle-inline" title="Re-render automatically when changing parameters">
+            <input id="chk-autorender" type="checkbox" checked />
+            <span>Auto</span>
+          </label>
+          <button id="btn-reset-params" class="btn btn-small btn-ghost" title="Reset all parameters to defaults">Reset</button>
+          <button id="btn-render" class="btn btn-small btn-primary">Render</button>
+        </div>
+      </div>
+      <div id="params-container" class="params-container">
+        <div class="muted pad">Loading parameters…</div>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

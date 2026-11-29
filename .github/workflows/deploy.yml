@@ -1,0 +1,52 @@
+name: Deploy OpenSCAD WebAssembly Viewer to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch official OpenSCAD WebAssembly package & open-source fonts
+        run: |
+          mkdir -p dist/wasm dist/fonts
+          cp index.html style.css app.js worker.js fonts.conf dist/
+
+          # Official OpenSCAD WebAssembly web package (Manifold backend)
+          curl -fsSL "https://files.openscad.org/rc/OpenSCAD-2026.11-RC1-WebAssembly-web.zip" -o /tmp/openscad-wasm.zip
+          unzip -o /tmp/openscad-wasm.zip -d dist/wasm/
+
+          # Compact SIL-OFL rounded fonts for OpenSCAD text() rendering
+          curl -fsSL "https://raw.githubusercontent.com/google/fonts/main/ofl/sniglet/Sniglet-ExtraBold.ttf" -o dist/fonts/Sniglet-ExtraBold.ttf
+          curl -fsSL "https://raw.githubusercontent.com/google/fonts/main/ofl/varelaround/VarelaRound-Regular.ttf" -o dist/fonts/VarelaRound-Regular.ttf
+
+          ls -lh dist/ dist/wasm/ dist/fonts/
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
