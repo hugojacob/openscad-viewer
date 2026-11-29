@@ -29,13 +29,21 @@ jobs:
           mkdir -p dist/wasm dist/fonts
           cp index.html style.css app.js worker.js fonts.conf dist/
 
+          CURL_OPTS="-fsSL --retry 3 --retry-delay 2 --connect-timeout 15"
+
           # Official OpenSCAD WebAssembly web package (Manifold backend)
-          curl -fsSL "https://files.openscad.org/rc/OpenSCAD-2026.11-RC1-WebAssembly-web.zip" -o /tmp/openscad-wasm.zip
+          curl $CURL_OPTS "https://files.openscad.org/rc/OpenSCAD-2026.11-RC1-WebAssembly-web.zip" -o /tmp/openscad-wasm.zip
           unzip -o /tmp/openscad-wasm.zip -d dist/wasm/
+          rm -f /tmp/openscad-wasm.zip
 
           # Compact SIL-OFL rounded fonts for OpenSCAD text() rendering
-          curl -fsSL "https://raw.githubusercontent.com/google/fonts/main/ofl/sniglet/Sniglet-ExtraBold.ttf" -o dist/fonts/Sniglet-ExtraBold.ttf
-          curl -fsSL "https://raw.githubusercontent.com/google/fonts/main/ofl/varelaround/VarelaRound-Regular.ttf" -o dist/fonts/VarelaRound-Regular.ttf
+          curl $CURL_OPTS "https://raw.githubusercontent.com/google/fonts/main/ofl/sniglet/Sniglet-ExtraBold.ttf" -o dist/fonts/Sniglet-ExtraBold.ttf
+          curl $CURL_OPTS "https://raw.githubusercontent.com/google/fonts/main/ofl/varelaround/VarelaRound-Regular.ttf" -o dist/fonts/VarelaRound-Regular.ttf
+
+          # Verify required runtime assets exist and are non-empty
+          for f in dist/wasm/openscad.js dist/wasm/openscad.wasm dist/fonts/Sniglet-ExtraBold.ttf dist/fonts/VarelaRound-Regular.ttf; do
+            test -s "$f" || { echo "Missing or empty asset: $f" >&2; exit 1; }
+          done
 
           ls -lh dist/ dist/wasm/ dist/fonts/
 

@@ -32,7 +32,8 @@ Add a single badge or link to any model repo's `README.md` (and optionally tag t
 | `repo` | GitHub repository (`owner/repo`) |
 | `file` | Path to `.scad` file inside the repo (optional — auto-detects the first `.scad` file if omitted) |
 | `ref` | Git branch, tag, or commit SHA (defaults to the repo's default branch) |
-| `url` | Load any CORS-enabled raw `.scad` URL directly |
+| `url` | Load any CORS-enabled raw `.scad` URL directly (`http:`/`https:`) |
+| `user` | Override the GitHub username scanned for `#openscad` repos in the gallery view |
 | `D_<name>` | Override any OpenSCAD Customizer parameter (e.g. `&D_part=housing&D_word=ALICE`) |
 | `embed=1` | Minimal UI mode for `<iframe>` embeds |
 

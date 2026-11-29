@@ -7,8 +7,10 @@ import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 // ============================================================================
 const DEFAULT_GITHUB_USER = 'hugojacob';
 const GALLERY_TOPIC = 'openscad';
+const VALID_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const RESERVED_URL_PARAMS = new Set(['repo', 'file', 'ref', 'url', 'embed', 'user']);
 
-// Curated fallback / metadata overrides (used immediately and if GitHub API rate-limits)
+// Curated fallback / metadata overrides for DEFAULT_GITHUB_USER
 const FALLBACK_MODELS = [
   {
     repo: 'hugojacob/gate_release_mechanism',
@@ -62,38 +64,191 @@ const elBtnRender = document.getElementById('btn-render');
 const elBtnResetParams = document.getElementById('btn-reset-params');
 
 // ============================================================================
-// Worker RPC Manager (cancels stale renders cleanly)
+// Utilities (Paths, URLs, Cloning, Filenames)
 // ============================================================================
-let worker = null;
-let rpcCounter = 0;
-const pendingRpcs = new Map();
-
-function getWorker() {
-  if (!worker) {
-    worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-    worker.onmessage = (e) => {
-      const { id, ok, error, ...rest } = e.data;
-      const pending = pendingRpcs.get(id);
-      if (!pending) return;
-      pendingRpcs.delete(id);
-      if (ok) pending.resolve(rest);
-      else pending.reject(new Error(error || 'OpenSCAD worker error'));
-    };
-    worker.onerror = (e) => {
-      for (const [, p] of pendingRpcs) p.reject(new Error(e.message || 'Worker crashed'));
-      pendingRpcs.clear();
-      worker = null;
-    };
-  }
-  return worker;
+function cloneVal(v) {
+  return Array.isArray(v) ? v.map(cloneVal) : v;
 }
 
-function callWorker(type, payload) {
-  const id = ++rpcCounter;
-  return new Promise((resolve, reject) => {
-    pendingRpcs.set(id, { resolve, reject });
-    getWorker().postMessage({ id, type, payload });
-  });
+function normalizeRepoPath(rawPath) {
+  const clean = String(rawPath || '').replace(/\\/g, '/');
+  const stack = [];
+  for (const seg of clean.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length === 0) {
+        throw new Error(`Invalid relative path escaping repository root: ${rawPath}`);
+      }
+      stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  if (stack.length === 0) {
+    throw new Error(`Invalid empty file path: ${rawPath}`);
+  }
+  return stack.join('/');
+}
+
+function encodePathSegments(path) {
+  return String(path)
+    .split('/')
+    .map((s) => encodeURIComponent(s))
+    .join('/');
+}
+
+function validateRepo(repo) {
+  const clean = String(repo || '').trim();
+  if (!VALID_REPO_RE.test(clean)) {
+    throw new Error(`Invalid GitHub repository "${clean}". Expected "owner/repo".`);
+  }
+  return clean;
+}
+
+function validateHttpUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported URL protocol "${parsed.protocol}". Only http: and https: are allowed.`);
+  }
+  return parsed;
+}
+
+function sanitizeFilenamePart(str) {
+  return String(str || '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^_+|_+$/g, '');
+}
+
+function stripScadComments(src) {
+  return src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+}
+
+function parseRepoInput(rawRepoInput, rawFileInput) {
+  const trimmed = rawRepoInput.trim();
+  let repo = trimmed;
+  let file = rawFileInput.trim();
+  let ref = '';
+
+  if (/^https?:\/\/(?:www\.)?github\.com\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      const parts = u.pathname.split('/').filter(Boolean);
+      if (parts.length >= 2) {
+        repo = `${parts[0]}/${parts[1].replace(/\.git$/i, '')}`;
+        if ((parts[2] === 'blob' || parts[2] === 'tree') && parts.length >= 4) {
+          ref = decodeURIComponent(parts[3]);
+          if (parts[2] === 'blob' && parts.length >= 5 && !file) {
+            file = parts.slice(4).map(decodeURIComponent).join('/');
+          }
+        }
+      }
+    } catch {
+      // Fall through to standard validation
+    }
+  } else {
+    repo = trimmed.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
+  }
+
+  return { repo, file, ref };
+}
+
+// ============================================================================
+// Worker RPC Manager (Preview worker with cancellation + isolated STL worker)
+// ============================================================================
+class WorkerClient {
+  constructor() {
+    this.worker = null;
+    this.rpcCounter = 0;
+    this.pending = new Map();
+  }
+
+  _ensureWorker() {
+    if (!this.worker) {
+      this.worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+      this.worker.onmessage = (e) => {
+        const { id, ok, error, logs, ...rest } = e.data;
+        const p = this.pending.get(id);
+        if (!p) return;
+        this.pending.delete(id);
+        if (ok) {
+          p.resolve({ logs, ...rest });
+        } else {
+          const err = new Error(error || 'OpenSCAD worker error');
+          err.logs = logs || [];
+          p.reject(err);
+        }
+      };
+      this.worker.onerror = (e) => {
+        const err = new Error(e.message || 'OpenSCAD worker crashed');
+        this._rejectAll(err);
+        this.worker = null;
+      };
+    }
+    return this.worker;
+  }
+
+  _rejectAll(err) {
+    for (const [, p] of this.pending) p.reject(err);
+    this.pending.clear();
+  }
+
+  hasPending() {
+    return this.pending.size > 0;
+  }
+
+  cancelAll() {
+    if (this.worker) {
+      this.worker.terminate();
+      this.worker = null;
+    }
+    const err = new Error('Render cancelled');
+    err.cancelled = true;
+    this._rejectAll(err);
+  }
+
+  call(type, payload) {
+    const id = ++this.rpcCounter;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this._ensureWorker().postMessage({ id, type, payload });
+    });
+  }
+}
+
+const previewWorker = new WorkerClient();
+const stlWorker = new WorkerClient();
+
+// ============================================================================
+// Loading Overlay Ref-Counting (prevents preview & STL export clobbering)
+// ============================================================================
+const activeLoading = new Map();
+
+function pushLoading(key, text) {
+  activeLoading.set(key, text);
+  elLoadingText.textContent = text;
+  elLoading.classList.remove('hidden');
+}
+
+function popLoading(key) {
+  activeLoading.delete(key);
+  if (activeLoading.size === 0) {
+    elLoading.classList.add('hidden');
+  } else {
+    const lastText = Array.from(activeLoading.values()).pop();
+    elLoadingText.textContent = lastText;
+  }
+}
+
+function showError(msg) {
+  elErrorText.textContent = msg;
+  elErrorBanner.classList.remove('hidden');
+}
+
+function clearError() {
+  elErrorBanner.classList.add('hidden');
 }
 
 // ============================================================================
@@ -119,6 +274,11 @@ function initThree() {
   renderer.setSize(w, h, false);
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.08;
+
+  elCanvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault();
+    showError('WebGL context was lost. Please reload the page to restore the 3D viewport.');
+  });
 
   controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
@@ -168,100 +328,145 @@ function initThree() {
 }
 
 function clearModel() {
-  while (modelGroup.children.length > 0) {
-    const child = modelGroup.children.pop();
-    if (child.geometry) child.geometry.dispose();
-    if (child.material) {
-      if (Array.isArray(child.material)) child.material.forEach((m) => m.dispose());
-      else child.material.dispose();
-    }
+  const children = [...modelGroup.children];
+  for (const child of children) {
+    modelGroup.remove(child);
+    child.traverse((obj) => {
+      if (obj.geometry) obj.geometry.dispose();
+      if (obj.material) {
+        if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
+        else obj.material.dispose();
+      }
+    });
   }
 }
 
-// Parse OpenSCAD --export-format=off with per-face RGBA colors
+// Parse OpenSCAD --export-format=off with per-face sRGB->linear RGBA colors
 function parseOffToMeshes(text) {
   const lines = text
     .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !l.startsWith('#'));
+    .map((l) => l.replace(/#.*$/, '').trim())
+    .filter((l) => l.length > 0);
 
   if (!lines.length) throw new Error('Model produced empty geometry.');
 
   let idx = 0;
   let headerCounts;
-  if (/^OFF(\s|$)/.test(lines[0])) {
-    headerCounts = lines[0].slice(3).trim();
+  const headerMatch = lines[0].match(/^(?:C|N|CN)?OFF(?:\s+(.*))?$/);
+  if (headerMatch) {
+    headerCounts = (headerMatch[1] || '').trim();
     idx = 1;
     if (!headerCounts) {
+      if (lines.length < 2) throw new Error('Invalid OFF file: missing vertex/face counts.');
       headerCounts = lines[1];
       idx = 2;
     }
   } else {
-    throw new Error('Unexpected OFF output from OpenSCAD.');
+    throw new Error('Unexpected OFF header from OpenSCAD.');
   }
 
   const [numVerts, numFaces] = headerCounts.split(/\s+/).map(Number);
-  if (!Number.isFinite(numVerts) || !Number.isFinite(numFaces) || numFaces === 0) {
+  if (!Number.isInteger(numVerts) || !Number.isInteger(numFaces) || numVerts < 3 || numFaces < 1) {
     throw new Error('Model rendered 0 faces (check Customizer parameters).');
+  }
+  if (idx + numVerts + numFaces > lines.length) {
+    throw new Error('Truncated OFF file from OpenSCAD.');
   }
 
   const verts = new Float32Array(numVerts * 3);
   for (let i = 0; i < numVerts; i++) {
     const p = lines[idx + i].split(/\s+/);
-    verts[i * 3] = Number(p[0]);
-    verts[i * 3 + 1] = Number(p[1]);
-    verts[i * 3 + 2] = Number(p[2]);
+    const x = Number(p[0]);
+    const y = Number(p[1]);
+    const z = Number(p[2]);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+      throw new Error(`Invalid vertex coordinates in OFF at vertex ${i}.`);
+    }
+    verts[i * 3] = x;
+    verts[i * 3 + 1] = y;
+    verts[i * 3 + 2] = z;
   }
   idx += numVerts;
 
   const opaquePos = [];
   const opaqueCol = [];
   const transPos = [];
-  const transCol = [];
-  let transAlphaSum = 0;
-  let transTriCount = 0;
+  const transCol = []; // 4-component RGBA vertex colors
 
-  // Default pleasant OpenSCAD golden-amber if face has no color
-  const defR = 0.96, defG = 0.80, defB = 0.28;
+  const tmpColor = new THREE.Color();
+  tmpColor.setRGB(0.96, 0.80, 0.28, THREE.SRGBColorSpace);
+  const defR = tmpColor.r, defG = tmpColor.g, defB = tmpColor.b;
 
   for (let f = 0; f < numFaces; f++) {
-    const parts = lines[idx + f].split(/\s+/).map(Number);
-    const n = parts[0];
-    if (n < 3) continue;
+    const rawTokens = lines[idx + f].split(/\s+/);
+    const n = Number(rawTokens[0]);
+    if (!Number.isInteger(n) || n < 3 || rawTokens.length < n + 1) continue;
 
-    let r = defR, g = defG, b = defB, a = 1.0;
-    if (parts.length >= n + 4) {
-      const c0 = parts[n + 1];
-      const c1 = parts[n + 2];
-      const c2 = parts[n + 3];
-      const c3 = parts.length >= n + 5 ? parts[n + 4] : 255;
-      // OpenSCAD writes 0..255 integers (handle 0..1 floats just in case)
-      const scale = c0 > 1 || c1 > 1 || c2 > 1 || c3 > 1 ? 1 / 255 : 1;
-      r = c0 * scale;
-      g = c1 * scale;
-      b = c2 * scale;
-      a = c3 * scale;
+    const faceVerts = new Array(n);
+    let validFace = true;
+    for (let k = 0; k < n; k++) {
+      const vi = Number(rawTokens[1 + k]);
+      if (!Number.isInteger(vi) || vi < 0 || vi >= numVerts) {
+        validFace = false;
+        break;
+      }
+      faceVerts[k] = vi;
     }
+    if (!validFace) continue;
 
-    const isTrans = a < 0.98;
-    const posArr = isTrans ? transPos : opaquePos;
-    const colArr = isTrans ? transCol : opaqueCol;
-    const v0 = parts[1];
+    let linR = defR, linG = defG, linB = defB, alpha = 1.0;
+    const colorRaw = rawTokens.slice(n + 1, Math.min(rawTokens.length, n + 5));
+    if (colorRaw.length >= 3) {
+      const colorNums = colorRaw.map(Number);
+      if (colorNums.every(Number.isFinite)) {
+        const hasGt1 = colorNums.some((c) => c > 1);
+        const hasDecimal = colorRaw.some((tok) => tok.includes('.'));
+        const isByteRange = hasGt1 || (!hasDecimal && colorNums.every((c) => Number.isInteger(c)));
+        const scale = isByteRange ? 1 / 255 : 1;
 
-    for (let k = 1; k < n - 1; k++) {
-      const v1 = parts[1 + k];
-      const v2 = parts[2 + k];
-      posArr.push(
-        verts[v0 * 3], verts[v0 * 3 + 1], verts[v0 * 3 + 2],
-        verts[v1 * 3], verts[v1 * 3 + 1], verts[v1 * 3 + 2],
-        verts[v2 * 3], verts[v2 * 3 + 1], verts[v2 * 3 + 2],
-      );
-      colArr.push(r, g, b, r, g, b, r, g, b);
-      if (isTrans) {
-        transAlphaSum += a;
-        transTriCount++;
+        const sr = Math.max(0, Math.min(1, colorNums[0] * scale));
+        const sg = Math.max(0, Math.min(1, colorNums[1] * scale));
+        const sb = Math.max(0, Math.min(1, colorNums[2] * scale));
+        alpha = colorNums.length >= 4 ? Math.max(0, Math.min(1, colorNums[3] * scale)) : 1.0;
+
+        tmpColor.setRGB(sr, sg, sb, THREE.SRGBColorSpace);
+        linR = tmpColor.r;
+        linG = tmpColor.g;
+        linB = tmpColor.b;
       }
     }
+
+    const isTrans = alpha < 0.98;
+    const v0 = faceVerts[0];
+
+    for (let k = 1; k < n - 1; k++) {
+      const v1 = faceVerts[k];
+      const v2 = faceVerts[k + 1];
+      if (isTrans) {
+        transPos.push(
+          verts[v0 * 3], verts[v0 * 3 + 1], verts[v0 * 3 + 2],
+          verts[v1 * 3], verts[v1 * 3 + 1], verts[v1 * 3 + 2],
+          verts[v2 * 3], verts[v2 * 3 + 1], verts[v2 * 3 + 2],
+        );
+        transCol.push(
+          linR, linG, linB, alpha,
+          linR, linG, linB, alpha,
+          linR, linG, linB, alpha,
+        );
+      } else {
+        opaquePos.push(
+          verts[v0 * 3], verts[v0 * 3 + 1], verts[v0 * 3 + 2],
+          verts[v1 * 3], verts[v1 * 3 + 1], verts[v1 * 3 + 2],
+          verts[v2 * 3], verts[v2 * 3 + 1], verts[v2 * 3 + 2],
+        );
+        opaqueCol.push(linR, linG, linB, linR, linG, linB, linR, linG, linB);
+      }
+    }
+  }
+
+  const triCount = (opaquePos.length + transPos.length) / 9;
+  if (triCount === 0) {
+    throw new Error('Model produced 0 valid triangles.');
   }
 
   const meshes = [];
@@ -284,16 +489,15 @@ function parseOffToMeshes(text) {
   if (transPos.length > 0) {
     const geom = new THREE.BufferGeometry();
     geom.setAttribute('position', new THREE.Float32BufferAttribute(transPos, 3));
-    geom.setAttribute('color', new THREE.Float32BufferAttribute(transCol, 3));
+    geom.setAttribute('color', new THREE.Float32BufferAttribute(transCol, 4));
     geom.computeVertexNormals();
-    const avgAlpha = Math.max(0.15, Math.min(0.85, transAlphaSum / transTriCount));
     const mat = new THREE.MeshStandardMaterial({
       vertexColors: true,
       roughness: 0.35,
       metalness: 0.05,
       flatShading: true,
       transparent: true,
-      opacity: avgAlpha,
+      opacity: 1.0,
       depthWrite: false,
       wireframe: wireframeMode,
       side: THREE.DoubleSide,
@@ -303,7 +507,19 @@ function parseOffToMeshes(text) {
     meshes.push(mesh);
   }
 
-  return { meshes, triCount: (opaquePos.length + transPos.length) / 9 };
+  return { meshes, triCount };
+}
+
+function updateCameraBounds() {
+  if (!lastBoundingBox || lastBoundingBox.isEmpty()) return;
+  const size = new THREE.Vector3();
+  lastBoundingBox.getSize(size);
+  const maxDim = Math.max(size.x, size.y, size.z, 20);
+  camera.near = Math.max(0.1, maxDim * 0.005);
+  camera.far = Math.max(2000, maxDim * 40);
+  controls.minDistance = Math.max(0.5, maxDim * 0.05);
+  controls.maxDistance = Math.max(2000, maxDim * 20);
+  camera.updateProjectionMatrix();
 }
 
 function loadMeshBuffer(format, buffer) {
@@ -318,6 +534,10 @@ function loadMeshBuffer(format, buffer) {
   } else {
     const loader = new STLLoader();
     const geom = loader.parse(buffer);
+    if (!geom.attributes.position || geom.attributes.position.count === 0) {
+      geom.dispose();
+      throw new Error('Model produced empty STL geometry.');
+    }
     geom.computeVertexNormals();
     const mat = new THREE.MeshStandardMaterial({
       color: 0xe2a83b,
@@ -331,6 +551,7 @@ function loadMeshBuffer(format, buffer) {
   }
 
   lastBoundingBox = new THREE.Box3().setFromObject(modelGroup);
+  updateCameraBounds();
   if (!hasFramedCamera) {
     setCameraPreset('iso');
     hasFramedCamera = true;
@@ -349,7 +570,7 @@ function setCameraPreset(preset) {
 
   controls.target.copy(center);
   if (preset === 'top') {
-    camera.position.set(center.x, center.y - 0.01, center.z + dist);
+    camera.position.set(center.x, center.y - dist * 0.001, center.z + dist);
   } else if (preset === 'front') {
     camera.position.set(center.x, center.y - dist, center.z);
   } else if (preset === 'side') {
@@ -357,21 +578,23 @@ function setCameraPreset(preset) {
   } else {
     camera.position.set(center.x + dist * 0.65, center.y - dist * 0.8, center.z + dist * 0.65);
   }
-  camera.near = Math.max(0.1, maxDim * 0.005);
-  camera.far = Math.max(2000, maxDim * 40);
-  camera.updateProjectionMatrix();
+  updateCameraBounds();
   controls.update();
 }
 
 // ============================================================================
-// GitHub Model Fetching (with auto .scad detection & recursive include/use)
+// GitHub Model Fetching (with auto .scad detection & normalized include/use)
 // ============================================================================
-async function resolveRepoInfo(repo, file, ref) {
-  let branch = ref;
-  let scadFile = file;
+async function resolveRepoInfo(rawRepo, rawFile, rawRef) {
+  const repo = validateRepo(rawRepo);
+  let branch = rawRef ? rawRef.trim() : '';
+  let scadFile = rawFile ? normalizeRepoPath(rawFile) : '';
 
   if (!branch || !scadFile) {
     const repoRes = await fetch(`https://api.github.com/repos/${repo}`);
+    if (repoRes.status === 404) {
+      throw new Error(`GitHub repository "${repo}" was not found (404) or is private.`);
+    }
     if (repoRes.ok) {
       const repoJson = await repoRes.json();
       if (!branch) branch = repoJson.default_branch || 'main';
@@ -381,19 +604,28 @@ async function resolveRepoInfo(repo, file, ref) {
   }
 
   if (!scadFile) {
-    const treeRes = await fetch(`https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`);
-    if (!treeRes.ok) throw new Error(`Could not list files in ${repo} (${treeRes.status}). Specify &file=model.scad.`);
+    const treeUrl = `https://api.github.com/repos/${repo}/git/trees/${encodePathSegments(branch)}?recursive=1`;
+    const treeRes = await fetch(treeUrl);
+    if (!treeRes.ok) {
+      throw new Error(`Could not list files in ${repo}@${branch} (${treeRes.status}). Specify &file=model.scad.`);
+    }
     const treeJson = await treeRes.json();
     const scadFiles = (treeJson.tree || [])
       .filter((n) => n.type === 'blob' && n.path.toLowerCase().endsWith('.scad'))
       .map((n) => n.path);
     if (!scadFiles.length) throw new Error(`No .scad files found in ${repo}.`);
-    // Prefer top-level .scad file
-    scadFiles.sort((a, b) => a.split('/').length - b.split('/').length);
-    scadFile = scadFiles[0];
+
+    const repoShort = repo.split('/')[1].toLowerCase();
+    const preferred = scadFiles.find((p) => p.toLowerCase() === `${repoShort}.scad`);
+    if (preferred) {
+      scadFile = preferred;
+    } else {
+      scadFiles.sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
+      scadFile = scadFiles[0];
+    }
   }
 
-  return { repo, file: scadFile, ref: branch };
+  return { repo, file: normalizeRepoPath(scadFile), ref: branch };
 }
 
 async function fetchScadBundle({ repo, file, ref, rawUrl }) {
@@ -401,42 +633,52 @@ async function fetchScadBundle({ repo, file, ref, rawUrl }) {
   const seen = new Set();
 
   async function fetchOne(relPath, urlOverride) {
-    const clean = relPath.replace(/^\/+/, '');
+    const clean = normalizeRepoPath(relPath);
     if (seen.has(clean)) return;
     seen.add(clean);
 
-    const url = urlOverride || `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(ref)}/${clean}`;
+    const url = urlOverride || `https://raw.githubusercontent.com/${repo}/${encodePathSegments(ref)}/${encodePathSegments(clean)}`;
     const res = await fetch(url);
     if (!res.ok) throw new Error(`Failed to fetch ${clean} (${res.status} from ${url})`);
     const content = await res.text();
     files.push({ path: clean, content });
 
-    // Discover relative include <...> / use <...> dependencies in the same repo
+    // Discover relative include <...> / use <...> dependencies (stripping comments first)
     if (!urlOverride) {
       const baseDir = clean.includes('/') ? clean.slice(0, clean.lastIndexOf('/') + 1) : '';
+      const stripped = stripScadComments(content);
       const depRegex = /^\s*(?:include|use)\s*<([^>]+)>/gm;
       let m;
-      while ((m = depRegex.exec(content)) !== null) {
+      while ((m = depRegex.exec(stripped)) !== null) {
         const dep = m[1].trim();
-        if (!dep.startsWith('/') && !dep.includes('://')) {
-          try {
-            await fetchOne(baseDir + dep);
-          } catch {
-            // Optional/external library — let OpenSCAD report if actually required
-          }
+        if (!dep || dep.startsWith('/') || dep.includes('://')) continue;
+        let normalizedDep;
+        try {
+          normalizedDep = normalizeRepoPath(baseDir + dep);
+        } catch {
+          continue; // Escapes repo root — skip safely
+        }
+        try {
+          await fetchOne(normalizedDep);
+        } catch {
+          // Optional/external library — let OpenSCAD report if required
         }
       }
     }
   }
 
   if (rawUrl) {
-    const name = rawUrl.split('/').pop().split('?')[0] || 'model.scad';
-    await fetchOne(name, rawUrl);
-    return { files, entryFile: name };
+    const parsedUrl = validateHttpUrl(rawUrl);
+    const rawSegment = decodeURIComponent(parsedUrl.pathname.split('/').pop() || '');
+    const safeName = sanitizeFilenamePart(rawSegment) || 'model.scad';
+    const entryName = safeName.toLowerCase().endsWith('.scad') ? safeName : `${safeName}.scad`;
+    await fetchOne(entryName, parsedUrl.href);
+    return { files, entryFile: entryName };
   }
 
-  await fetchOne(file);
-  return { files, entryFile: file };
+  const normalizedEntry = normalizeRepoPath(file);
+  await fetchOne(normalizedEntry);
+  return { files, entryFile: normalizedEntry };
 }
 
 // ============================================================================
@@ -454,21 +696,45 @@ const viewerState = {
   values: {},
   renderTimer: null,
   renderSeq: 0,
+  shareResetTimer: null,
 };
 
 function parseQueryOverride(raw, param) {
+  if (Array.isArray(param.initial)) {
+    let parsed = null;
+    try {
+      const maybe = JSON.parse(raw);
+      if (Array.isArray(maybe)) parsed = maybe;
+    } catch {
+      const trimmed = raw.trim().replace(/^\[|\]$/g, '');
+      parsed = trimmed ? trimmed.split(',').map((s) => s.trim()) : [];
+    }
+    if (!Array.isArray(parsed) || parsed.length !== param.initial.length) {
+      return cloneVal(param.initial);
+    }
+    return param.initial.map((defItem, idx) => {
+      const el = parsed[idx];
+      if (typeof defItem === 'boolean') return el === true || el === 'true' || el === '1';
+      if (typeof defItem === 'number') {
+        const n = Number(el);
+        return Number.isFinite(n) ? n : defItem;
+      }
+      return String(el ?? defItem);
+    });
+  }
   if (param.type === 'boolean') return raw === 'true' || raw === '1';
-  if (param.type === 'number' && !Array.isArray(param.initial)) {
+  if (param.type === 'number') {
+    if (String(raw).trim() === '') return param.initial;
     const n = Number(raw);
     return Number.isFinite(n) ? n : param.initial;
   }
   return raw;
 }
 
-function buildCustomizerUI(paramSet, urlParams) {
+function buildCustomizerUI(paramSet, urlParams, preserveOpenGroups = null) {
   elParamsContainer.innerHTML = '';
   const params = (paramSet?.parameters || []).filter(
-    (p) => !(p.group && /^hidden/i.test(p.group.trim()))
+    (p) => !(p.group && /^hidden$/i.test(p.group.trim()))
   );
 
   viewerState.paramSchema = params;
@@ -487,22 +753,24 @@ function buildCustomizerUI(paramSet, urlParams) {
     if (!groups.has(gName)) groups.set(gName, []);
     groups.get(gName).push(p);
 
-    viewerState.defaults[p.name] = p.initial;
+    viewerState.defaults[p.name] = cloneVal(p.initial);
     const overrideKey = 'D_' + p.name;
     if (urlParams.has(overrideKey)) {
       viewerState.values[p.name] = parseQueryOverride(urlParams.get(overrideKey), p);
-    } else if (urlParams.has(p.name) && !['repo', 'file', 'ref', 'url', 'embed'].includes(p.name)) {
+    } else if (urlParams.has(p.name) && !RESERVED_URL_PARAMS.has(p.name)) {
       viewerState.values[p.name] = parseQueryOverride(urlParams.get(p.name), p);
     } else {
-      viewerState.values[p.name] = p.initial;
+      viewerState.values[p.name] = cloneVal(p.initial);
     }
   }
 
   let groupIndex = 0;
+  let fieldCounter = 0;
   for (const [groupName, groupParams] of groups) {
     const details = document.createElement('details');
     details.className = 'param-group';
-    details.open = groupIndex < 2; // Open first two groups by default
+    details.dataset.groupName = groupName;
+    details.open = preserveOpenGroups ? preserveOpenGroups.has(groupName) : groupIndex < 2;
     groupIndex++;
 
     const summary = document.createElement('summary');
@@ -516,10 +784,12 @@ function buildCustomizerUI(paramSet, urlParams) {
       const row = document.createElement('div');
       row.className = 'param-row';
       const val = viewerState.values[p.name];
+      const inputId = `param-input-${++fieldCounter}`;
 
-      if (p.type === 'boolean') {
+      if (p.type === 'boolean' && !Array.isArray(p.initial)) {
         const wrap = document.createElement('label');
         wrap.className = 'param-bool-row';
+        wrap.htmlFor = inputId;
         const left = document.createElement('div');
         const nm = document.createElement('div');
         nm.className = 'param-name';
@@ -532,6 +802,7 @@ function buildCustomizerUI(paramSet, urlParams) {
           left.appendChild(cap);
         }
         const chk = document.createElement('input');
+        chk.id = inputId;
         chk.type = 'checkbox';
         chk.checked = Boolean(val);
         chk.dataset.param = p.name;
@@ -545,6 +816,7 @@ function buildCustomizerUI(paramSet, urlParams) {
         const nm = document.createElement('label');
         nm.className = 'param-name';
         nm.textContent = p.name;
+        if (!Array.isArray(p.initial)) nm.htmlFor = inputId;
         labelRow.appendChild(nm);
         row.appendChild(labelRow);
 
@@ -555,26 +827,96 @@ function buildCustomizerUI(paramSet, urlParams) {
           row.appendChild(cap);
         }
 
-        if (Array.isArray(p.options) && p.options.length > 0) {
+        if (Array.isArray(p.initial)) {
+          const grid = document.createElement('div');
+          grid.className = 'param-vector-grid';
+          const vecVal = Array.isArray(val) ? cloneVal(val) : cloneVal(p.initial);
+          viewerState.values[p.name] = vecVal;
+
+          p.initial.forEach((defEl, elemIdx) => {
+            const cell = document.createElement('div');
+            cell.className = 'param-vector-item';
+
+            const idxTag = document.createElement('span');
+            idxTag.className = 'param-vector-idx';
+            idxTag.textContent = String(elemIdx);
+            cell.appendChild(idxTag);
+
+            const elInput = document.createElement('input');
+            elInput.id = `${inputId}-${elemIdx}`;
+            elInput.setAttribute('aria-label', `${p.name}[${elemIdx}]`);
+
+            if (typeof defEl === 'boolean') {
+              elInput.type = 'checkbox';
+              elInput.checked = Boolean(vecVal[elemIdx]);
+              elInput.addEventListener('change', () => {
+                const next = cloneVal(viewerState.values[p.name]);
+                next[elemIdx] = elInput.checked;
+                onParamChanged(p.name, next);
+              });
+            } else if (typeof defEl === 'number') {
+              elInput.type = 'number';
+              elInput.value = String(vecVal[elemIdx]);
+              elInput.step = p.step != null ? String(p.step) : 'any';
+              if (p.min != null) elInput.min = String(p.min);
+              if (p.max != null) elInput.max = String(p.max);
+              elInput.addEventListener('input', () => {
+                if (elInput.value.trim() === '') return;
+                const n = Number(elInput.value);
+                if (Number.isFinite(n)) {
+                  const next = cloneVal(viewerState.values[p.name]);
+                  next[elemIdx] = n;
+                  onParamChanged(p.name, next);
+                }
+              });
+            } else {
+              elInput.type = 'text';
+              elInput.value = String(vecVal[elemIdx] ?? '');
+              elInput.addEventListener('input', () => {
+                const next = cloneVal(viewerState.values[p.name]);
+                next[elemIdx] = elInput.value;
+                onParamChanged(p.name, next);
+              });
+            }
+
+            cell.appendChild(elInput);
+            grid.appendChild(cell);
+          });
+          row.appendChild(grid);
+        } else if (Array.isArray(p.options) && p.options.length > 0) {
           const sel = document.createElement('select');
+          sel.id = inputId;
           sel.dataset.param = p.name;
+
+          let matched = false;
           for (const opt of p.options) {
             const o = document.createElement('option');
             o.value = String(opt.value);
             o.textContent = opt.name ? `${opt.name}` : String(opt.value);
-            if (String(opt.value) === String(val)) o.selected = true;
+            if (String(opt.value) === String(val)) {
+              o.selected = true;
+              matched = true;
+            }
             sel.appendChild(o);
           }
+
+          if (!matched) {
+            const fallbackOpt = p.options.find((o) => String(o.value) === String(p.initial)) || p.options[0];
+            sel.value = String(fallbackOpt.value);
+            viewerState.values[p.name] = p.type === 'number' ? Number(fallbackOpt.value) : String(fallbackOpt.value);
+          }
+
           sel.addEventListener('change', () => {
             const parsed = p.type === 'number' ? Number(sel.value) : sel.value;
             onParamChanged(p.name, parsed);
           });
           row.appendChild(sel);
-        } else if (p.type === 'number' && !Array.isArray(p.initial)) {
+        } else if (p.type === 'number') {
           const inputRow = document.createElement('div');
           inputRow.className = 'param-input-row';
 
           const num = document.createElement('input');
+          num.id = inputId;
           num.type = 'number';
           num.value = String(val);
           num.step = p.step != null ? String(p.step) : 'any';
@@ -582,20 +924,31 @@ function buildCustomizerUI(paramSet, urlParams) {
           if (p.max != null) num.max = String(p.max);
           num.dataset.param = p.name;
 
-          if (p.min != null && p.max != null) {
+          if (p.min != null && p.max != null && p.max > p.min) {
             const range = document.createElement('input');
             range.type = 'range';
             range.min = String(p.min);
             range.max = String(p.max);
-            range.step = p.step != null ? String(p.step) : String((p.max - p.min) / 100);
+            const isIntSlider =
+              p.step == null &&
+              Number.isInteger(p.min) &&
+              Number.isInteger(p.max) &&
+              Number.isInteger(p.initial);
+            range.step = p.step != null
+              ? String(p.step)
+              : isIntSlider
+                ? '1'
+                : String((p.max - p.min) / 100);
             range.value = String(val);
             range.dataset.paramRange = p.name;
+            range.setAttribute('aria-label', `${p.name} slider`);
 
             range.addEventListener('input', () => {
               num.value = range.value;
               onParamChanged(p.name, Number(range.value));
             });
             num.addEventListener('input', () => {
+              if (num.value.trim() === '') return;
               const n = Number(num.value);
               if (Number.isFinite(n)) {
                 range.value = String(n);
@@ -606,6 +959,7 @@ function buildCustomizerUI(paramSet, urlParams) {
           } else {
             num.style.width = '100%';
             num.addEventListener('input', () => {
+              if (num.value.trim() === '') return;
               const n = Number(num.value);
               if (Number.isFinite(n)) onParamChanged(p.name, n);
             });
@@ -615,8 +969,12 @@ function buildCustomizerUI(paramSet, urlParams) {
           row.appendChild(inputRow);
         } else if (p.type === 'string') {
           const txt = document.createElement('input');
+          txt.id = inputId;
           txt.type = 'text';
           txt.value = String(val ?? '');
+          if (Number.isInteger(p.maxLength) && p.maxLength > 0) {
+            txt.maxLength = p.maxLength;
+          }
           txt.dataset.param = p.name;
           txt.addEventListener('input', () => onParamChanged(p.name, txt.value));
           row.appendChild(txt);
@@ -642,7 +1000,7 @@ function getModifiedVars() {
 }
 
 function onParamChanged(name, value) {
-  viewerState.values[name] = value;
+  viewerState.values[name] = cloneVal(value);
   if (elChkAutoRender.checked) {
     clearTimeout(viewerState.renderTimer);
     viewerState.renderTimer = setTimeout(() => triggerRender(), 350);
@@ -650,71 +1008,90 @@ function onParamChanged(name, value) {
 }
 
 // ============================================================================
-// Rendering & STL Export
+// Rendering (with stale-job cancellation + OFF->STL fallback) & STL Export
 // ============================================================================
-function setLoading(show, text = 'Rendering…') {
-  elLoadingText.textContent = text;
-  elLoading.classList.toggle('hidden', !show);
-}
-
-function showError(msg) {
-  elErrorText.textContent = msg;
-  elErrorBanner.classList.remove('hidden');
-}
-
-function clearError() {
-  elErrorBanner.classList.add('hidden');
-}
-
 async function triggerRender() {
+  clearTimeout(viewerState.renderTimer);
   const seq = ++viewerState.renderSeq;
+
+  // Terminate any long-running stale preview render immediately
+  if (previewWorker.hasPending()) {
+    previewWorker.cancelAll();
+  }
+
   clearError();
-  setLoading(true, 'Rendering 3D model (Manifold WASM)…');
+  pushLoading('render', 'Rendering 3D model (Manifold WASM)…');
   elBtnRender.disabled = true;
 
   try {
     const vars = getModifiedVars();
-    const res = await callWorker('render', {
-      files: viewerState.files,
-      entryFile: viewerState.entryFile,
-      vars,
-      format: 'off',
-    });
-    if (seq !== viewerState.renderSeq) return; // Superseded by newer render
+    let res;
+    let triCount;
 
-    elConsoleOutput.textContent = (res.logs || []).join('\n') || '(No console output)';
-    const triCount = loadMeshBuffer(res.format, res.buffer);
+    try {
+      res = await previewWorker.call('render', {
+        files: viewerState.files,
+        entryFile: viewerState.entryFile,
+        vars,
+        format: 'off',
+      });
+      if (seq !== viewerState.renderSeq) return;
+      elConsoleOutput.textContent = (res.logs || []).join('\n') || '(No console output)';
+      triCount = loadMeshBuffer(res.format, res.buffer);
+    } catch (offErr) {
+      if (offErr?.cancelled || seq !== viewerState.renderSeq) return;
+      // Fallback to binary STL if OFF export or parsing fails
+      pushLoading('render', 'OFF unavailable, falling back to binary STL…');
+      res = await previewWorker.call('render', {
+        files: viewerState.files,
+        entryFile: viewerState.entryFile,
+        vars,
+        format: 'stl',
+      });
+      if (seq !== viewerState.renderSeq) return;
+      elConsoleOutput.textContent = (res.logs || []).join('\n') || '(No console output)';
+      triCount = loadMeshBuffer('stl', res.buffer);
+    }
+
     elRenderStats.textContent = `${triCount.toLocaleString()} tris · ${(res.elapsedMs / 1000).toFixed(2)}s`;
-    elBtnDownloadStl.disabled = false;
+    if (!stlWorker.hasPending()) {
+      elBtnDownloadStl.disabled = false;
+    }
   } catch (err) {
-    if (seq !== viewerState.renderSeq) return;
+    if (err?.cancelled || seq !== viewerState.renderSeq) return;
+    if (Array.isArray(err.logs) && err.logs.length > 0) {
+      elConsoleOutput.textContent = err.logs.join('\n');
+    }
     showError(err.message || String(err));
     elRenderStats.textContent = 'Render failed';
   } finally {
     if (seq === viewerState.renderSeq) {
-      setLoading(false);
+      popLoading('render');
       elBtnRender.disabled = false;
     }
   }
 }
 
 async function downloadStl() {
+  if (stlWorker.hasPending()) return;
   clearError();
-  setLoading(true, 'Generating binary STL…');
+  pushLoading('stl', 'Generating binary STL…');
   elBtnDownloadStl.disabled = true;
 
   try {
     const vars = getModifiedVars();
-    const res = await callWorker('render', {
+    const res = await stlWorker.call('render', {
       files: viewerState.files,
       entryFile: viewerState.entryFile,
       vars,
       format: 'stl',
     });
-    const stem = (viewerState.entryFile || 'model').replace(/\.scad$/i, '').split('/').pop();
-    const partSuffix = vars.part ? `_${vars.part}` : '';
-    const wordSuffix = vars.word ? `_${String(vars.word).replace(/[^a-zA-Z0-9_-]/g, '')}` : '';
-    const filename = `${stem}${partSuffix}${wordSuffix}.stl`;
+    const rawStem = (viewerState.entryFile || 'model').replace(/\.scad$/i, '').split('/').pop();
+    const stem = sanitizeFilenamePart(rawStem) || 'model';
+    const partPart = vars.part ? sanitizeFilenamePart(vars.part) : '';
+    const wordPart = vars.word ? sanitizeFilenamePart(vars.word) : '';
+    const suffix = [partPart, wordPart].filter(Boolean).join('_');
+    const filename = `${stem}${suffix ? '_' + suffix : ''}.stl`;
 
     const blob = new Blob([res.buffer], { type: 'application/octet-stream' });
     const url = URL.createObjectURL(blob);
@@ -726,9 +1103,12 @@ async function downloadStl() {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 4000);
   } catch (err) {
+    if (Array.isArray(err.logs) && err.logs.length > 0) {
+      elConsoleOutput.textContent = err.logs.join('\n');
+    }
     showError(`STL export failed: ${err.message || err}`);
   } finally {
-    setLoading(false);
+    popLoading('stl');
     elBtnDownloadStl.disabled = false;
   }
 }
@@ -736,8 +1116,16 @@ async function downloadStl() {
 // ============================================================================
 // Gallery View (Auto-discovers repos tagged with topic "openscad")
 // ============================================================================
-function renderGalleryCards(models) {
+function renderGalleryCards(models, emptyMessage = '') {
   elGalleryGrid.innerHTML = '';
+  if (!models.length) {
+    const empty = document.createElement('div');
+    empty.className = 'muted pad';
+    empty.textContent = emptyMessage || 'No OpenSCAD repositories found. Load any public GitHub repo using the bar above.';
+    elGalleryGrid.appendChild(empty);
+    return;
+  }
+
   for (const m of models) {
     const card = document.createElement('article');
     card.className = 'model-card';
@@ -751,7 +1139,7 @@ function renderGalleryCards(models) {
     thumb.href = viewerHref;
     if (m.preview) {
       const img = document.createElement('img');
-      img.src = `https://raw.githubusercontent.com/${m.repo}/${encodeURIComponent(m.ref || 'main')}/${m.preview}`;
+      img.src = `https://raw.githubusercontent.com/${m.repo}/${encodePathSegments(m.ref || 'main')}/${encodePathSegments(m.preview)}`;
       img.alt = m.title;
       img.loading = 'lazy';
       img.onerror = () => { thumb.innerHTML = '<span class="model-thumb-placeholder">◆</span>'; };
@@ -783,7 +1171,7 @@ function renderGalleryCards(models) {
     btnGh.className = 'btn btn-ghost';
     btnGh.href = `https://github.com/${m.repo}`;
     btnGh.target = '_blank';
-    btnGh.rel = 'noopener';
+    btnGh.rel = 'noopener noreferrer';
     btnGh.textContent = 'GitHub ↗';
 
     actions.append(btnOpen, btnGh);
@@ -797,23 +1185,26 @@ async function showGallery(user) {
   elGalleryView.classList.remove('hidden');
   elViewerView.classList.add('hidden');
 
-  const modelsByRepo = new Map(FALLBACK_MODELS.map((m) => [m.repo.toLowerCase(), { ...m }]));
-  renderGalleryCards(Array.from(modelsByRepo.values()));
+  const owner = (user || DEFAULT_GITHUB_USER).trim();
+  const isDefaultOwner = owner.toLowerCase() === DEFAULT_GITHUB_USER.toLowerCase();
+  const modelsByRepo = new Map(
+    isDefaultOwner ? FALLBACK_MODELS.map((m) => [m.repo.toLowerCase(), { ...m }]) : []
+  );
 
-  const owner = user || DEFAULT_GITHUB_USER;
+  if (modelsByRepo.size > 0) {
+    renderGalleryCards(Array.from(modelsByRepo.values()));
+  }
   elGalleryStatus.textContent = `Discovering @${owner} repos tagged #${GALLERY_TOPIC}…`;
 
   try {
     const res = await fetch(`https://api.github.com/users/${encodeURIComponent(owner)}/repos?per_page=100&sort=updated`);
     if (!res.ok) throw new Error(`GitHub API ${res.status}`);
     const repos = await res.json();
-    let discovered = 0;
 
     for (const r of repos) {
       if (r.archived || r.private) continue;
       const topics = r.topics || [];
       if (!topics.includes(GALLERY_TOPIC)) continue;
-      discovered++;
       const key = r.full_name.toLowerCase();
       if (!modelsByRepo.has(key)) {
         modelsByRepo.set(key, {
@@ -827,10 +1218,13 @@ async function showGallery(user) {
       }
     }
 
-    renderGalleryCards(Array.from(modelsByRepo.values()));
-    elGalleryStatus.textContent = `${modelsByRepo.size} models available`;
+    const list = Array.from(modelsByRepo.values());
+    renderGalleryCards(list, `No public repositories tagged #${GALLERY_TOPIC} found for @${owner}.`);
+    elGalleryStatus.textContent = `${list.length} model${list.length === 1 ? '' : 's'} available`;
   } catch {
-    elGalleryStatus.textContent = `${modelsByRepo.size} featured models`;
+    const list = Array.from(modelsByRepo.values());
+    renderGalleryCards(list, `Could not query GitHub repositories for @${owner}. Enter owner/repo above to open a model directly.`);
+    elGalleryStatus.textContent = list.length > 0 ? `${list.length} featured models` : 'GitHub API unavailable';
   }
 }
 
@@ -851,17 +1245,19 @@ async function showViewer(params) {
   elBtnDownloadStl.classList.remove('hidden');
   elBtnToggleSidebar.classList.remove('hidden');
 
-  initThree();
-  setLoading(true, 'Loading OpenSCAD WebAssembly & model…');
-
-  // Warm up WASM in parallel with fetching the .scad file
-  const warmupPromise = callWorker('warmup', {}).catch(() => {});
+  pushLoading('init', 'Loading OpenSCAD WebAssembly & model…');
 
   try {
+    initThree();
+
+    // Warm up WASM in parallel with fetching the .scad file
+    const warmupPromise = previewWorker.call('warmup', {}).catch(() => {});
+
     const rawUrl = params.get('url');
     if (rawUrl) {
-      viewerState.rawUrl = rawUrl;
-      const bundle = await fetchScadBundle({ rawUrl });
+      const parsedUrl = validateHttpUrl(rawUrl);
+      viewerState.rawUrl = parsedUrl.href;
+      const bundle = await fetchScadBundle({ rawUrl: parsedUrl.href });
       viewerState.files = bundle.files;
       viewerState.entryFile = bundle.entryFile;
       elBreadcrumb.textContent = bundle.entryFile;
@@ -877,7 +1273,7 @@ async function showViewer(params) {
       viewerState.ref = resolved.ref;
 
       elBreadcrumb.textContent = `${resolved.repo} / ${resolved.file}`;
-      elGithubLink.href = `https://github.com/${resolved.repo}/blob/${encodeURIComponent(resolved.ref)}/${resolved.file}`;
+      elGithubLink.href = `https://github.com/${resolved.repo}/blob/${encodePathSegments(resolved.ref)}/${encodePathSegments(resolved.file)}`;
       elGithubLink.classList.remove('hidden');
       document.title = `${resolved.file} — OpenSCAD Viewer`;
 
@@ -887,9 +1283,9 @@ async function showViewer(params) {
     }
 
     await warmupPromise;
-    setLoading(true, 'Parsing Customizer parameters…');
+    pushLoading('init', 'Parsing Customizer parameters…');
     try {
-      const { paramSet } = await callWorker('parseParams', {
+      const { paramSet } = await previewWorker.call('parseParams', {
         files: viewerState.files,
         entryFile: viewerState.entryFile,
       });
@@ -898,9 +1294,10 @@ async function showViewer(params) {
       elParamsContainer.innerHTML = '<div class="muted pad">Customizer unavailable for this file.</div>';
     }
 
+    popLoading('init');
     await triggerRender();
   } catch (err) {
-    setLoading(false);
+    popLoading('init');
     showError(err.message || String(err));
   }
 }
@@ -910,11 +1307,11 @@ async function showViewer(params) {
 // ============================================================================
 elLoadForm.addEventListener('submit', (e) => {
   e.preventDefault();
-  const repo = elInputRepo.value.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\/$/, '');
-  const file = elInputFile.value.trim();
+  const { repo, file, ref } = parseRepoInput(elInputRepo.value, elInputFile.value);
   if (!repo) return;
   const qs = new URLSearchParams({ repo });
   if (file) qs.set('file', file);
+  if (ref) qs.set('ref', ref);
   location.href = `./?${qs.toString()}`;
 });
 
@@ -922,8 +1319,12 @@ elBtnRender.addEventListener('click', () => triggerRender());
 elBtnDownloadStl.addEventListener('click', () => downloadStl());
 
 elBtnResetParams.addEventListener('click', () => {
-  viewerState.values = { ...viewerState.defaults };
-  buildCustomizerUI({ parameters: viewerState.paramSchema }, new URLSearchParams());
+  const openGroups = new Set(
+    Array.from(elParamsContainer.querySelectorAll('details.param-group[open]'))
+      .map((d) => d.dataset.groupName)
+      .filter(Boolean)
+  );
+  buildCustomizerUI({ parameters: viewerState.paramSchema }, new URLSearchParams(), openGroups);
   triggerRender();
 });
 
@@ -941,14 +1342,16 @@ elBtnShare.addEventListener('click', async () => {
     if (viewerState.ref && viewerState.ref !== 'main') qs.set('ref', viewerState.ref);
   }
   for (const [k, v] of Object.entries(getModifiedVars())) {
-    qs.set('D_' + k, String(v));
+    qs.set('D_' + k, Array.isArray(v) ? JSON.stringify(v) : String(v));
   }
   const shareUrl = `${location.origin}${location.pathname}?${qs.toString()}`;
   try {
     await navigator.clipboard.writeText(shareUrl);
-    const orig = elBtnShare.textContent;
     elBtnShare.textContent = 'Copied!';
-    setTimeout(() => (elBtnShare.textContent = orig), 1400);
+    clearTimeout(viewerState.shareResetTimer);
+    viewerState.shareResetTimer = setTimeout(() => {
+      elBtnShare.textContent = 'Share';
+    }, 1400);
   } catch {
     prompt('Copy share link:', shareUrl);
   }

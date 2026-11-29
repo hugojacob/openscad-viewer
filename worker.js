@@ -3,6 +3,8 @@
 
 import OpenSCAD from './wasm/openscad.js';
 
+const VALID_VAR_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
 let compiledModulePromise = null;
 let fontsPromise = null;
 
@@ -14,9 +16,19 @@ async function getCompiledWasm() {
       if (!res.ok) {
         throw new Error(`Failed to fetch openscad.wasm (${res.status}). Run "make fetch-wasm" for local dev.`);
       }
+      if (typeof WebAssembly.compileStreaming === 'function') {
+        try {
+          return await WebAssembly.compileStreaming(res.clone());
+        } catch {
+          // Fallback if server doesn't serve application/wasm MIME type
+        }
+      }
       const bytes = await res.arrayBuffer();
       return WebAssembly.compile(bytes);
-    })();
+    })().catch((err) => {
+      compiledModulePromise = null;
+      throw err;
+    });
   }
   return compiledModulePromise;
 }
@@ -25,25 +37,52 @@ async function getFontFiles() {
   if (!fontsPromise) {
     fontsPromise = (async () => {
       const manifest = [
-        { src: './fonts.conf', dst: '/fonts/fonts.conf' },
-        { src: './fonts/Sniglet-ExtraBold.ttf', dst: '/fonts/Sniglet-ExtraBold.ttf' },
-        { src: './fonts/VarelaRound-Regular.ttf', dst: '/fonts/VarelaRound-Regular.ttf' },
+        { src: './fonts.conf', dsts: ['/fonts/fonts.conf', '/etc/fonts/fonts.conf'] },
+        { src: './fonts/Sniglet-ExtraBold.ttf', dsts: ['/fonts/Sniglet-ExtraBold.ttf'] },
+        { src: './fonts/VarelaRound-Regular.ttf', dsts: ['/fonts/VarelaRound-Regular.ttf'] },
       ];
-      const loaded = [];
-      for (const item of manifest) {
-        try {
-          const res = await fetch(new URL(item.src, import.meta.url));
-          if (res.ok) {
-            loaded.push({ dst: item.dst, data: new Uint8Array(await res.arrayBuffer()) });
+      const results = await Promise.all(
+        manifest.map(async (item) => {
+          try {
+            const res = await fetch(new URL(item.src, import.meta.url));
+            if (!res.ok) return null;
+            const data = new Uint8Array(await res.arrayBuffer());
+            return item.dsts.map((dst) => ({ dst, data }));
+          } catch {
+            return null;
           }
-        } catch {
-          // Non-fatal: models without text() still render cleanly
-        }
+        })
+      );
+      const succeeded = results.filter(Boolean);
+      const loaded = succeeded.flat();
+      // Do not permanently cache partial/empty font failures so transient network errors recover
+      if (succeeded.length < manifest.length) {
+        fontsPromise = null;
       }
       return loaded;
     })();
   }
   return fontsPromise;
+}
+
+function normalizeWorkPath(rawPath) {
+  const clean = String(rawPath || '').replace(/\\/g, '/');
+  const stack = [];
+  for (const seg of clean.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length === 0) {
+        throw new Error(`Invalid relative path escaping workspace: ${rawPath}`);
+      }
+      stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  if (stack.length === 0) {
+    throw new Error(`Empty file path: ${rawPath}`);
+  }
+  return stack.join('/');
 }
 
 function ensureDir(FS, filePath) {
@@ -72,26 +111,45 @@ async function runOpenSCAD({ files, entryFile, args, outPath, mountFonts = true 
   ]);
 
   const logs = [];
-  const instance = await OpenSCAD({
+  let rejectInstantiate;
+  const instantiateFailure = new Promise((_, reject) => {
+    rejectInstantiate = reject;
+  });
+
+  const instancePromise = OpenSCAD({
     noInitialRun: true,
     print: (line) => logs.push(String(line)),
     printErr: (line) => logs.push(String(line)),
+    preRun: [
+      (mod) => {
+        if (mod && mod.ENV) {
+          mod.ENV.FONTCONFIG_FILE = '/fonts/fonts.conf';
+        }
+      },
+    ],
     instantiateWasm(imports, successCallback) {
       WebAssembly.instantiate(wasmModule, imports)
         .then((inst) => successCallback(inst, wasmModule))
         .catch((err) => {
-          logs.push(`WASM instantiate error: ${err}`);
+          logs.push(`WASM instantiate error: ${err?.message || err}`);
+          rejectInstantiate(new Error(`WebAssembly instantiation failed: ${err?.message || err}`));
         });
       return {};
     },
   });
 
+  let instance;
+  try {
+    instance = await Promise.race([instancePromise, instantiateFailure]);
+  } catch (err) {
+    err.logs = logs;
+    throw err;
+  }
+
   const { FS } = instance;
-  try { FS.mkdir('/locale'); } catch {}
-  try { FS.mkdir('/tmp'); } catch {}
-  try { FS.mkdir('/tmp/fontconfig-cache'); } catch {}
-  try { FS.mkdir('/fonts'); } catch {}
-  try { FS.mkdir('/work'); } catch {}
+  for (const dir of ['/locale', '/tmp', '/tmp/fontconfig-cache', '/fonts', '/etc', '/etc/fonts', '/work']) {
+    try { FS.mkdir(dir); } catch {}
+  }
 
   for (const f of fontFiles) {
     ensureDir(FS, f.dst);
@@ -99,7 +157,8 @@ async function runOpenSCAD({ files, entryFile, args, outPath, mountFonts = true 
   }
 
   for (const file of files) {
-    const target = '/work/' + file.path.replace(/^\/+/, '');
+    const safeRel = normalizeWorkPath(file.path);
+    const target = '/work/' + safeRel;
     ensureDir(FS, target);
     FS.writeFile(target, file.content);
   }
@@ -107,7 +166,7 @@ async function runOpenSCAD({ files, entryFile, args, outPath, mountFonts = true 
   // OpenSCAD WASM resolves fontconfig from $(cwd)/fonts
   FS.chdir('/');
 
-  const fullEntry = '/work/' + entryFile.replace(/^\/+/, '');
+  const fullEntry = '/work/' + normalizeWorkPath(entryFile);
   const fullArgs = [fullEntry, ...args];
 
   let exitCode = 0;
@@ -115,23 +174,37 @@ async function runOpenSCAD({ files, entryFile, args, outPath, mountFonts = true 
     exitCode = instance.callMain(fullArgs);
   } catch (e) {
     if (typeof e === 'number' && instance.formatException) {
-      throw new Error(instance.formatException(e));
+      const err = new Error(instance.formatException(e));
+      err.logs = logs;
+      throw err;
     }
-    // Emscripten ExitStatus on exit(0) is harmless
     if (e && typeof e === 'object' && e.name === 'ExitStatus') {
       exitCode = e.status;
     } else {
-      throw e;
+      const err = e instanceof Error ? e : new Error(String(e));
+      err.logs = logs;
+      throw err;
     }
   }
 
   const elapsedMs = Math.round(performance.now() - t0);
   if (exitCode !== 0) {
     const tail = logs.slice(-12).join('\n');
-    throw new Error(`OpenSCAD exited with code ${exitCode}${tail ? '\n' + tail : ''}`);
+    const err = new Error(`OpenSCAD exited with code ${exitCode}${tail ? '\n' + tail : ''}`);
+    err.logs = logs;
+    throw err;
   }
 
-  const output = FS.readFile(outPath);
+  let output;
+  try {
+    output = FS.readFile(outPath);
+  } catch {
+    const tail = logs.slice(-12).join('\n');
+    const err = new Error(`OpenSCAD produced no output geometry (${outPath}).${tail ? '\n' + tail : ''}`);
+    err.logs = logs;
+    throw err;
+  }
+
   return { output, logs, elapsedMs };
 }
 
@@ -161,7 +234,13 @@ self.onmessage = async (event) => {
 
     if (type === 'render') {
       const { files, entryFile, vars = {}, format = 'off' } = payload;
-      const defArgs = Object.entries(vars).flatMap(([k, v]) => ['-D', `${k}=${formatScadValue(v)}`]);
+      const defArgs = [];
+      for (const [k, v] of Object.entries(vars)) {
+        if (!VALID_VAR_NAME.test(k)) {
+          throw new Error(`Invalid OpenSCAD parameter name: ${k}`);
+        }
+        defArgs.push('-D', `${k}=${formatScadValue(v)}`);
+      }
       const exportFmt = format === 'stl' ? 'binstl' : 'off';
       const outPath = format === 'stl' ? '/tmp/out.stl' : '/tmp/out.off';
 
@@ -180,6 +259,11 @@ self.onmessage = async (event) => {
 
     throw new Error(`Unknown worker action: ${type}`);
   } catch (err) {
-    self.postMessage({ id, ok: false, error: err?.message || String(err) });
+    self.postMessage({
+      id,
+      ok: false,
+      error: err?.message || String(err),
+      logs: Array.isArray(err?.logs) ? err.logs : [],
+    });
   }
 };
