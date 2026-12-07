@@ -39,8 +39,16 @@ const FALLBACK_MODELS = [
     repo: 'hugojacob/animal-memory-game',
     file: 'scad/animal_memory_game.scad',
     ref: 'main',
-    title: 'Animal Emoji Memory Game & Toddler Case',
-    description: '15-pair (30-card) flat animal emoji memory game with flush face-down inlays and a toddler-safe vertical storage case for Bambu Lab P1S.',
+    title: 'Animal Emoji Memory Game Cards',
+    description: '15-pair (30-card) flat animal emoji memory game (50×50×2 mm) with flush face-down white inlays for the Bambu Lab P1S.',
+    preview: 'images/preview_cards.png',
+  },
+  {
+    repo: 'hugojacob/animal-memory-game',
+    file: 'scad/animal_memory_case.scad',
+    ref: 'main',
+    title: 'Toddler-Safe Vertical Card Case',
+    description: '30-card vertical storage box with dual compliant spring-tab detents — easy for a 2-year-old to pull open, stays shut in a bag.',
     preview: 'images/preview_cards.png',
   },
 ];
@@ -1406,12 +1414,11 @@ async function showGallery(user) {
 
   const owner = (user || DEFAULT_GITHUB_USER).trim();
   const isDefaultOwner = owner.toLowerCase() === DEFAULT_GITHUB_USER.toLowerCase();
-  const modelsByRepo = new Map(
-    isDefaultOwner ? FALLBACK_MODELS.map((m) => [m.repo.toLowerCase(), { ...m }]) : []
-  );
+  const models = isDefaultOwner ? FALLBACK_MODELS.map((m) => ({ ...m })) : [];
+  const coveredRepos = new Set(models.map((m) => m.repo.toLowerCase()));
 
-  if (modelsByRepo.size > 0) {
-    renderGalleryCards(Array.from(modelsByRepo.values()));
+  if (models.length > 0) {
+    renderGalleryCards(models);
   }
   elGalleryStatus.textContent = `Discovering @${owner} repos tagged #${GALLERY_TOPIC}…`;
 
@@ -1425,8 +1432,9 @@ async function showGallery(user) {
       const topics = r.topics || [];
       if (!topics.includes(GALLERY_TOPIC)) continue;
       const key = r.full_name.toLowerCase();
-      if (!modelsByRepo.has(key)) {
-        modelsByRepo.set(key, {
+      if (!coveredRepos.has(key)) {
+        coveredRepos.add(key);
+        models.push({
           repo: r.full_name,
           file: '',
           ref: r.default_branch || 'main',
@@ -1437,13 +1445,11 @@ async function showGallery(user) {
       }
     }
 
-    const list = Array.from(modelsByRepo.values());
-    renderGalleryCards(list, `No public repositories tagged #${GALLERY_TOPIC} found for @${owner}.`);
-    elGalleryStatus.textContent = `${list.length} model${list.length === 1 ? '' : 's'} available`;
+    renderGalleryCards(models, `No public repositories tagged #${GALLERY_TOPIC} found for @${owner}.`);
+    elGalleryStatus.textContent = `${models.length} model${models.length === 1 ? '' : 's'} available`;
   } catch {
-    const list = Array.from(modelsByRepo.values());
-    renderGalleryCards(list, `Could not query GitHub repositories for @${owner}. Enter owner/repo above to open a model directly.`);
-    elGalleryStatus.textContent = list.length > 0 ? `${list.length} featured models` : 'GitHub API unavailable';
+    renderGalleryCards(models, `Could not query GitHub repositories for @${owner}. Enter owner/repo above to open a model directly.`);
+    elGalleryStatus.textContent = models.length > 0 ? `${models.length} featured models` : 'GitHub API unavailable';
   }
 }
 
