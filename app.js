@@ -35,6 +35,14 @@ const FALLBACK_MODELS = [
     description: 'Single-line rounded-edge name puzzle sized under 22 cm. Type any name in the Customizer and download ready-to-print STLs.',
     preview: 'preview_assembly.png',
   },
+  {
+    repo: 'hugojacob/animal-memory-game',
+    file: 'scad/animal_memory_game.scad',
+    ref: 'main',
+    title: 'Animal Emoji Memory Game & Toddler Case',
+    description: '15-pair (30-card) flat animal emoji memory game with flush face-down inlays and a toddler-safe vertical storage case for Bambu Lab P1S.',
+    preview: 'images/preview_cards.png',
+  },
 ];
 
 // ============================================================================
